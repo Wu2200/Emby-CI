@@ -2,16 +2,18 @@ FROM node:18-alpine
 
 WORKDIR /app
 
-# 复制依赖文件并安装
 COPY package.json ./
-RUN npm install
+RUN npm install --omit=dev && npm cache clean --force
 
-# 复制所有源代码
 COPY . .
 
-# Hugging Face 默认暴露 7860 端口
-ENV PORT=7860
-EXPOSE 7860
+RUN mkdir -p /data && chown -R node:node /app /data
+USER node
 
-# 启动命令
+ENV NODE_ENV=production
+ENV PORT=7860
+
+EXPOSE 7860
+VOLUME ["/data"]
+
 CMD ["npm", "start"]

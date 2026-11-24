@@ -1,0 +1,11 @@
+.git
+.github
+node_modules
+npm-debug.log
+npm-debug.log.*
+.env
+.env.*
+data.json
+data.json.tmp
+*.session
+*.session-journal
