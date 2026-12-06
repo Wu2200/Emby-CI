@@ -419,7 +419,7 @@ function getBeijingParts(timestamp = Date.now()) {
 
 function isBeijingQuietHours(timestamp = Date.now()) {
     const hour = getBeijingParts(timestamp).hour;
-    return hour >= 6 && hour < 10;
+    return hour >= 6 && hour < 12;
 }
 
 function getBeijingTimeAtHour(timestamp, hour) {
@@ -429,19 +429,19 @@ function getBeijingTimeAtHour(timestamp, hour) {
 
 function moveOutOfQuietHours(timestamp) {
     const parts = getBeijingParts(timestamp);
-    if (parts.hour >= 6 && parts.hour < 10) {
-        return getBeijingTimeAtHour(timestamp, 10);
+    if (parts.hour >= 6 && parts.hour < 12) {
+        return getBeijingTimeAtHour(timestamp, 12);
     }
     return timestamp;
 }
 
 function applyQuietHoursToDueTasks(data, now = Date.now()) {
     const parts = getBeijingParts(now);
-    if (parts.hour < 6 || parts.hour >= 10 || !Array.isArray(data.bots)) {
+    if (parts.hour < 6 || parts.hour >= 12 || !Array.isArray(data.bots)) {
         return false;
     }
 
-    const resumeAt = getBeijingTimeAtHour(now, 10);
+    const resumeAt = getBeijingTimeAtHour(now, 12);
     let changed = false;
     for (const bot of data.bots) {
         if (!bot || !bot.states || typeof bot.states !== 'object') continue;
@@ -568,7 +568,7 @@ function getNextRandomTime(days = 1) {
 
     const targetBjMs = Date.UTC(bjDate.getUTCFullYear(), bjDate.getUTCMonth(), bjDate.getUTCDate() + stepDays);
 
-    const minTimeBjMs = targetBjMs + 10 * 60 * 60 * 1000;
+    const minTimeBjMs = targetBjMs + 12 * 60 * 60 * 1000;
     const maxTimeBjMs = targetBjMs + 23.5 * 60 * 60 * 1000;
 
     const randomBjMs = Math.floor(Math.random() * (maxTimeBjMs - minTimeBjMs)) + minTimeBjMs;
