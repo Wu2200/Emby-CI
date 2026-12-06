@@ -1,5 +1,15 @@
 const { loadData, maskPhone, getPhoneHash, getDeviceConfig, getBjDateString, getDaysDiffBj } = require("./utils");
 
+function escapeHtml(str) {
+    if (str === null || str === undefined) return "";
+    return String(str)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+}
+
 function renderAccountsHtml() {
     const data = loadData();
     if (data.accounts.length === 0) {
@@ -8,14 +18,14 @@ function renderAccountsHtml() {
 
     let html = "";
     data.accounts.forEach((acc) => {
-        const phoneHash = getPhoneHash(acc.phone);
+        const phoneHash = escapeHtml(getPhoneHash(acc.phone));
         const devConf = getDeviceConfig(acc.phone);
         html += `
             <div class="account-card" style="padding:15px; margin-bottom:15px; border-radius:12px;">
                 <div style="display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid var(--border); padding-bottom:10px; margin-bottom:12px;">
                     <div>
-                        <h3 style="margin:0; font-size:16px;">📱 ${maskPhone(acc.phone)}</h3>
-                        <div style="font-size:11px; color:var(--text-sec); margin-top:2px;">${devConf.deviceModel} · iOS ${devConf.systemVersion}</div>
+                        <h3 style="margin:0; font-size:16px;">📱 ${escapeHtml(maskPhone(acc.phone))}</h3>
+                        <div style="font-size:11px; color:var(--text-sec); margin-top:2px;">${escapeHtml(devConf.deviceModel)} · iOS ${escapeHtml(devConf.systemVersion)}</div>
                     </div>
                     <div style="display:flex; gap:8px;">
                         <form action="/get-tg-code" method="POST" class="ajax-form" style="margin:0;">
@@ -81,6 +91,10 @@ function renderBotsHtml() {
             return '';
         }).join('\n');
 
+        const botUsernameEscaped = escapeHtml(b.username);
+        const botNameEscaped = escapeHtml(b.name || b.username);
+        const botId = getPhoneHash(b.username || "").slice(0, 12);
+
         let timesHtml = "";
         if (b.enabledAccounts && b.enabledAccounts.length > 0) {
             const todayBj = getBjDateString();
@@ -89,8 +103,8 @@ function renderBotsHtml() {
             timesHtml = b.enabledAccounts.map(phone => {
                 const state = (b.states && b.states[phone]) || {};
                 const nextTimeStr = state.nextRunTime ? new Date(state.nextRunTime).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }) : "未设定";
-                const last4 = phone.slice(-4);
-                
+                const last4 = escapeHtml(phone.slice(-4));
+
                 const lastSuccessBj = state.lastSuccessTime ? getBjDateString(state.lastSuccessTime) : "";
                 const isCheckinSuccessToday = (todayBj === lastSuccessBj);
                 const isAttemptedToday = (state.lastRetryDate === todayBj);
@@ -130,12 +144,13 @@ function renderBotsHtml() {
                         renewStatusTag = "<span style='color:#34c759; font-weight:600;'>[✅今日已续费]</span> ";
                     }
                     const passText = isNeverRenewed ? "待首次续费" : `已过${daysPassed}天`;
-                    renewInfo = `<div style="font-size:11px; color:var(--text-sec); margin-top:2px;">🔄 续费: ${renewStatusTag}${state.lastRenewDate ? state.lastRenewDate : '未续费'} (${passText}/周期${renewDays}天)</div>`;
+                    const renewDateText = state.lastRenewDate ? escapeHtml(state.lastRenewDate) : '未续费';
+                    renewInfo = `<div style="font-size:11px; color:var(--text-sec); margin-top:2px;">🔄 续费: ${renewStatusTag}${renewDateText} (${passText}/周期${renewDays}天)</div>`;
                 }
-                
+
                 return `
                 <div style="font-size:12px; color:#555; margin-top:4px; padding:6px 8px; background:var(--input-bg); border-radius:6px;">
-                    <div>${statusIcon} 尾号${last4}: ${nextTimeStr}${statusText}</div>
+                    <div>${statusIcon} 尾号${last4}: ${escapeHtml(nextTimeStr)}${statusText}</div>
                     ${renewInfo}
                 </div>`;
             }).join("");
@@ -145,19 +160,18 @@ function renderBotsHtml() {
 
         let testButtons = "";
         if (b.enabledAccounts && b.enabledAccounts.length > 0) {
-            const botId = b.username.replace(/[^a-zA-Z0-9]/g, '_');
             const hasRenew = Array.isArray(b.renewSteps) && b.renewSteps.length > 0;
 
             testButtons = b.enabledAccounts.map(phone => {
                 const phoneHash = getPhoneHash(phone);
-                const last4 = phone.slice(-4);
-                const testKey = `${botId}-${last4}`;
+                const last4 = escapeHtml(phone.slice(-4));
+                const testKey = `${botId}-${phoneHash.slice(0, 8)}`;
 
                 if (!hasRenew) {
                     return `
                     <form action="/run-single-bot" method="POST" class="ajax-form" style="margin:0; display:inline-block; vertical-align: middle;">
-                        <input type="hidden" name="phoneHash" value="${phoneHash}">
-                        <input type="hidden" name="bot" value="${b.username}">
+                        <input type="hidden" name="phoneHash" value="${escapeHtml(phoneHash)}">
+                        <input type="hidden" name="bot" value="${botUsernameEscaped}">
                         <button type="submit" class="btn-action" style="background:#e5f1ff; color:#007aff; padding:4px 8px; font-size:11px; margin-right:4px;">测试尾号${last4}</button>
                     </form>`;
                 } else {
@@ -166,13 +180,13 @@ function renderBotsHtml() {
                         <button type="button" class="btn-action" id="btn-test-${testKey}" onclick="showTestOptions('${testKey}')" style="background:#e5f1ff; color:#007aff; padding:4px 8px; font-size:11px;">测试尾号${last4}</button>
                         <div id="opt-test-${testKey}" style="display:none; align-items:center; gap:3px;">
                             <form action="/run-single-bot" method="POST" class="ajax-form" style="margin:0; display:inline-block;">
-                                <input type="hidden" name="phoneHash" value="${phoneHash}">
-                                <input type="hidden" name="bot" value="${b.username}">
+                                <input type="hidden" name="phoneHash" value="${escapeHtml(phoneHash)}">
+                                <input type="hidden" name="bot" value="${botUsernameEscaped}">
                                 <button type="submit" class="btn-action" style="background:#e5f1ff; color:#007aff; padding:4px 8px; font-size:11px;">签到</button>
                             </form>
                             <form action="/run-single-renew" method="POST" class="ajax-form" style="margin:0; display:inline-block;">
-                                <input type="hidden" name="phoneHash" value="${phoneHash}">
-                                <input type="hidden" name="bot" value="${b.username}">
+                                <input type="hidden" name="phoneHash" value="${escapeHtml(phoneHash)}">
+                                <input type="hidden" name="bot" value="${botUsernameEscaped}">
                                 <button type="submit" class="btn-action" style="background:#fff2e8; color:#fa541c; padding:4px 8px; font-size:11px;">续费</button>
                             </form>
                             <button type="button" onclick="hideTestOptions('${testKey}')" style="background:#e5e5ea; color:#1c1c1e; border:none; border-radius:4px; padding:2px 6px; font-size:10px; cursor:pointer; height:22px; line-height:18px;">✕</button>
@@ -184,18 +198,17 @@ function renderBotsHtml() {
 
         let inlineEditAccountsForm = "";
         if (data.accounts.length > 0) {
-            const botId = b.username.replace(/[^a-zA-Z0-9]/g, '_');
             inlineEditAccountsForm = `
             <div style="display:inline-flex; align-items:center; gap:4px; vertical-align: middle;">
                 <button type="button" class="btn-action" onclick="showEditAccountsForm('${botId}')" id="btn-edit-acc-${botId}" style="background:#007aff; color:#fff; padding:2px 6px; font-size:11px; margin:0; height:22px; line-height:18px; vertical-align: middle;">编辑账号</button>
                 
                 <form action="/update-bot-accounts" method="POST" class="ajax-form" id="form-edit-acc-${botId}" style="margin:0; display:none; align-items:center; gap:6px; flex-wrap:wrap; vertical-align: middle; padding:6px; background:var(--input-bg); border-radius:8px; margin-top:6px; width:100%;">
-                    <input type="hidden" name="bot" value="${b.username}">
+                    <input type="hidden" name="bot" value="${botUsernameEscaped}">
                     <div style="display:flex; flex-wrap:wrap; gap:8px; width:100%; margin-bottom:6px;">
                         ${data.accounts.map(acc => {
-                            const phoneHash = getPhoneHash(acc.phone);
+                            const phoneHash = escapeHtml(getPhoneHash(acc.phone));
                             const isChecked = b.enabledAccounts && b.enabledAccounts.includes(acc.phone) ? "checked" : "";
-                            const last4 = acc.phone.slice(-4);
+                            const last4 = escapeHtml(acc.phone.slice(-4));
                             return `
                             <label style="display:inline-flex; align-items:center; font-size:11px; cursor:pointer; background:#fff; padding:2px 6px; border-radius:4px; border:1px solid var(--border);">
                                 <input type="checkbox" name="enabledAccounts" value="${phoneHash}" ${isChecked} style="margin-right:4px; width:12px; height:12px;">
@@ -211,15 +224,18 @@ function renderBotsHtml() {
             </div>`;
         }
 
+        const checkinDays = Math.max(1, parseInt(b.checkinIntervalDays) || 1);
+        const renewDays = Math.max(0, parseInt(b.renewIntervalDays) || 0);
+
         html += `
             <div class="bot-card" style="padding:15px; margin-bottom:15px; border-radius:12px; border:1px solid var(--border); background:#fff;">
                 <div style="display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid var(--border); padding-bottom:8px; margin-bottom:8px;">
                     <div>
-                        <h3 style="margin:0; font-size:16px;">🤖 ${b.name} <span class="text-sec" style="font-size:12px; font-weight:normal;">${b.username}</span></h3>
-                        <div style="font-size:11px; color:var(--text-sec); margin-top:3px;">签到周期: 每${b.checkinIntervalDays || 1}天 · 续费周期: ${b.renewIntervalDays > 0 ? '每' + b.renewIntervalDays + '天' : '未开启'}</div>
+                        <h3 style="margin:0; font-size:16px;">🤖 ${botNameEscaped} <span class="text-sec" style="font-size:12px; font-weight:normal;">${botUsernameEscaped}</span></h3>
+                        <div style="font-size:11px; color:var(--text-sec); margin-top:3px;">签到周期: 每${checkinDays}天 · 续费周期: ${renewDays > 0 ? '每' + renewDays + '天' : '未开启'}</div>
                     </div>
                     <form action="/remove-bot" method="POST" class="ajax-form" data-confirm="确定要删除这个机器人吗？此操作不可恢复。" style="margin:0;">
-                        <input type="hidden" name="bot" value="${b.username}">
+                        <input type="hidden" name="bot" value="${botUsernameEscaped}">
                         <button type="submit" class="btn-action" style="background:#ffe5e5; color:#ff3b30;">删除</button>
                     </form>
                 </div>
@@ -243,42 +259,42 @@ function renderBotsHtml() {
                 <details style="font-size:12px; margin-top:8px; border-top:1px dashed var(--border); padding-top:8px;">
                     <summary style="cursor:pointer; color:#007aff; font-weight:500; outline:none;">⚙️ 自定义配置</summary>
                     <form action="/update-bot-config" method="POST" class="ajax-form" style="margin-top:8px;">
-                        <input type="hidden" name="bot" value="${b.username}">
+                        <input type="hidden" name="bot" value="${botUsernameEscaped}">
 
                         <div style="margin-bottom:8px;">
                             <label style="display:block; margin-bottom:4px; font-weight:600; color:var(--text);">机器人用户名 @xxx:</label>
-                            <input type="text" name="botUsername" value="${b.username}" required class="custom-input" style="margin:0;">
+                            <input type="text" name="botUsername" value="${botUsernameEscaped}" required class="custom-input" style="margin:0;">
                         </div>
                         
                         <div style="margin-bottom:8px;">
                             <label style="display:block; margin-bottom:4px; font-weight:600; color:var(--text);">机器人昵称:</label>
-                            <input type="text" name="botName" value="${b.name || b.username}" required class="custom-input" style="margin:0;">
+                            <input type="text" name="botName" value="${botNameEscaped}" required class="custom-input" style="margin:0;">
                         </div>
 
                         <div style="display:flex; gap:8px; margin-bottom:8px;">
                             <div style="flex:1;">
                                 <label style="display:block; margin-bottom:4px; font-weight:600; color:var(--text);">签到周期 (天):</label>
-                                <input type="number" min="1" name="checkinIntervalDays" value="${b.checkinIntervalDays || 1}" required class="custom-input" style="margin:0;">
+                                <input type="number" min="1" name="checkinIntervalDays" value="${checkinDays}" required class="custom-input" style="margin:0;">
                             </div>
                             <div style="flex:1;">
                                 <label style="display:block; margin-bottom:4px; font-weight:600; color:var(--text);">续费周期 (天，0为禁用):</label>
-                                <input type="number" min="0" name="renewIntervalDays" value="${b.renewIntervalDays || 0}" required class="custom-input" style="margin:0;">
+                                <input type="number" min="0" name="renewIntervalDays" value="${renewDays}" required class="custom-input" style="margin:0;">
                             </div>
                         </div>
 
                         <div style="margin-bottom:8px;">
                             <label style="display:block; margin-bottom:4px; font-weight:600; color:var(--text);">签到步骤配置:</label>
-                            <textarea name="stepsStr" rows="3" class="custom-textarea" placeholder="发送: /start&#10;发送并撤回: 签到&#10;Ai识别&#10;点击: 签到" style="margin:0;">${stepsStr}</textarea>
+                            <textarea name="stepsStr" rows="3" class="custom-textarea" placeholder="发送: /start&#10;发送并撤回: 签到&#10;Ai识别&#10;点击: 签到" style="margin:0;">${escapeHtml(stepsStr)}</textarea>
                         </div>
 
                         <div style="margin-bottom:8px;">
                             <label style="display:block; margin-bottom:4px; font-weight:600; color:var(--text);">续费步骤配置 (在签到成功后执行):</label>
-                            <textarea name="renewStepsStr" rows="3" class="custom-textarea" placeholder="点击: 续费&#10;点击: 确认续费" style="margin:0;">${renewStepsStr}</textarea>
+                            <textarea name="renewStepsStr" rows="3" class="custom-textarea" placeholder="点击: 续费&#10;点击: 确认续费" style="margin:0;">${escapeHtml(renewStepsStr)}</textarea>
                         </div>
 
                         <div style="margin-bottom:8px;">
                             <label style="display:block; margin-bottom:4px; font-weight:600; color:var(--text);">签到/续费结果检测关键词 (逗号分隔):</label>
-                            <input type="text" name="checkKeywords" value="${b.checkKeywords || ''}" placeholder="签到与续费检测关键词，逗号分隔，留空不检测" class="custom-input" style="margin:0;">
+                            <input type="text" name="checkKeywords" value="${escapeHtml(b.checkKeywords || '')}" placeholder="签到与续费检测关键词，逗号分隔，留空不检测" class="custom-input" style="margin:0;">
                         </div>
 
                         <button type="submit" class="btn-action" style="margin-top:6px; width:100%; background:#34c759; color:#fff; padding:6px;">保存配置</button>
@@ -292,6 +308,12 @@ function renderBotsHtml() {
 
 function renderMainHtml() {
     const data = loadData();
+    const model1 = escapeHtml(data.aiSettings?.model1 || '');
+    const model2 = escapeHtml(data.aiSettings?.model2 || '');
+    const model3 = escapeHtml(data.aiSettings?.model3 || '');
+    const keepAliveUrl = escapeHtml(data.keepAlive?.url || '');
+    const keepAliveInterval = Math.max(60, parseInt(data.keepAlive?.interval) || 300);
+
     return `
         <!DOCTYPE html>
         <html>
@@ -389,20 +411,20 @@ function renderMainHtml() {
                     <form action="/save-aisettings" method="POST" class="ajax-form">
                         <div style="margin-bottom: 10px;">
                             <label style="display:block; margin-bottom:4px; font-weight:600; color:var(--text); font-size:13px;">模型 1 主模型:</label>
-                            <select name="model1" data-value="${data.aiSettings?.model1 || ''}" style="padding: 12px; width: 100%; border: 1px solid var(--border); border-radius: 10px; background: var(--input-bg); color: var(--text); outline: none; font-size: 15px;">
-                                <option value="${data.aiSettings?.model1 || ''}">${data.aiSettings?.model1 || '-- 未选择 --'}</option>
+                            <select name="model1" data-value="${model1}" style="padding: 12px; width: 100%; border: 1px solid var(--border); border-radius: 10px; background: var(--input-bg); color: var(--text); outline: none; font-size: 15px;">
+                                <option value="${model1}">${model1 || '-- 未选择 --'}</option>
                             </select>
                         </div>
                         <div style="margin-bottom: 10px;">
                             <label style="display:block; margin-bottom:4px; font-weight:600; color:var(--text); font-size:13px;">模型 2 备用模型:</label>
-                            <select name="model2" data-value="${data.aiSettings?.model2 || ''}" style="padding: 12px; width: 100%; border: 1px solid var(--border); border-radius: 10px; background: var(--input-bg); color: var(--text); outline: none; font-size: 15px;">
-                                <option value="${data.aiSettings?.model2 || ''}">${data.aiSettings?.model2 || '-- 未选择 --'}</option>
+                            <select name="model2" data-value="${model2}" style="padding: 12px; width: 100%; border: 1px solid var(--border); border-radius: 10px; background: var(--input-bg); color: var(--text); outline: none; font-size: 15px;">
+                                <option value="${model2}">${model2 || '-- 未选择 --'}</option>
                             </select>
                         </div>
                         <div style="margin-bottom: 10px;">
                             <label style="display:block; margin-bottom:4px; font-weight:600; color:var(--text); font-size:13px;">模型 3 备用模型:</label>
-                            <select name="model3" data-value="${data.aiSettings?.model3 || ''}" style="padding: 12px; width: 100%; border: 1px solid var(--border); border-radius: 10px; background: var(--input-bg); color: var(--text); outline: none; font-size: 15px;">
-                                <option value="${data.aiSettings?.model3 || ''}">${data.aiSettings?.model3 || '-- 未选择 --'}</option>
+                            <select name="model3" data-value="${model3}" style="padding: 12px; width: 100%; border: 1px solid var(--border); border-radius: 10px; background: var(--input-bg); color: var(--text); outline: none; font-size: 15px;">
+                                <option value="${model3}">${model3 || '-- 未选择 --'}</option>
                             </select>
                         </div>
                         <button type="submit" class="btn-primary" style="background:#10a37f;">保存 AI 设置</button>
@@ -420,6 +442,7 @@ function renderMainHtml() {
                     <div id="login-step-2" style="display:none;">
                         <p style="font-size:13px; color:var(--text-sec); margin-top:0;">验证码已发送，请查收 Telegram 消息。</p>
                         <form action="/verify-code" method="POST" class="ajax-form" id="form-code">
+                            <input type="hidden" name="loginId" id="login-id-code" value="">
                             <input type="text" name="code" placeholder="输入验证码" required>
                             <button type="submit" class="btn-primary">验证</button>
                         </form>
@@ -427,6 +450,7 @@ function renderMainHtml() {
                     <div id="login-step-3" style="display:none;">
                         <p style="font-size:13px; color:#ff9500; margin-top:0;">账号已开启两步验证，请输入密码。</p>
                         <form action="/verify-password" method="POST" class="ajax-form" id="form-password">
+                            <input type="hidden" name="loginId" id="login-id-password" value="">
                             <input type="password" name="password" placeholder="两步验证密码" required>
                             <button type="submit" class="btn-primary" style="background:#ff9500;">验证密码并登录</button>
                         </form>
@@ -444,14 +468,33 @@ function renderMainHtml() {
                 <div class="card">
                     <div class="card-title">⚙️ 保活机制 防休眠</div>
                     <form action="/save-keepalive" method="POST" class="ajax-form">
-                        <input type="text" name="url" value="${data.keepAlive?.url || ''}" placeholder="应用网址 URL 留空关闭">
-                        <input type="number" name="interval" value="${data.keepAlive?.interval || 300}" min="60" placeholder="请求间隔 秒" required>
+                        <input type="text" name="url" value="${keepAliveUrl}" placeholder="应用网址 URL 留空关闭">
+                        <input type="number" name="interval" value="${keepAliveInterval}" min="60" placeholder="请求间隔 秒" required>
                         <button type="submit" class="btn-primary" style="background:#5856d6;">保存设置</button>
                     </form>
                 </div>
             </div>
 
             <script>
+                let pendingAccountsRefresh = false;
+                let pendingBotsRefresh = false;
+
+                function isContainerBusy(el) {
+                    if (!el) return false;
+                    if (document.activeElement && el.contains(document.activeElement)) return true;
+                    if (el.querySelector('details[open]')) return true;
+                    if (el.querySelector('textarea[data-revealed="1"]')) return true;
+                    const editForms = el.querySelectorAll('form[id^="form-edit-acc-"]');
+                    for (const f of editForms) {
+                        if (f.style.display && f.style.display !== 'none') return true;
+                    }
+                    const testOpts = el.querySelectorAll('div[id^="opt-test-"]');
+                    for (const opt of testOpts) {
+                        if (opt.style.display && opt.style.display !== 'none') return true;
+                    }
+                    return false;
+                }
+
                 function showEditAccountsForm(botId) {
                     document.getElementById('btn-edit-acc-' + botId).style.display = 'none';
                     document.getElementById('form-edit-acc-' + botId).style.display = 'block';
@@ -460,6 +503,9 @@ function renderMainHtml() {
                 function hideEditAccountsForm(botId) {
                     document.getElementById('btn-edit-acc-' + botId).style.display = 'inline-block';
                     document.getElementById('form-edit-acc-' + botId).style.display = 'none';
+                    if (pendingBotsRefresh) {
+                        refreshAccounts();
+                    }
                 }
 
                 function showTestOptions(key) {
@@ -477,8 +523,19 @@ function renderMainHtml() {
                     if (btn && opt) {
                         btn.style.display = 'inline-block';
                         opt.style.display = 'none';
+                        if (pendingBotsRefresh) {
+                            refreshAccounts();
+                        }
                     }
                 }
+
+                document.addEventListener('toggle', (e) => {
+                    if (e.target && e.target.tagName === 'DETAILS' && !e.target.open) {
+                        if (pendingAccountsRefresh || pendingBotsRefresh) {
+                            refreshAccounts();
+                        }
+                    }
+                }, true);
 
                 async function fetchAiModels() {
                     const btn = document.getElementById('btn-fetch-models');
@@ -512,9 +569,9 @@ function renderMainHtml() {
                         const select = document.querySelector(\`select[name="\${name}"]\`);
                         if (!select) return;
                         const currentValue = selectedValues[name] || select.getAttribute('data-value') || '';
-                        
+
                         select.innerHTML = '<option value="">-- 未选择 --</option>';
-                        
+
                         if (currentValue && !models.includes(currentValue)) {
                             const opt = document.createElement('option');
                             opt.value = currentValue;
@@ -522,7 +579,7 @@ function renderMainHtml() {
                             opt.selected = true;
                             select.appendChild(opt);
                         }
-                        
+
                         models.forEach(m => {
                             const opt = document.createElement('option');
                             opt.value = m;
@@ -567,11 +624,12 @@ function renderMainHtml() {
                         if (data.success) {
                             const textareaId = 'sess-' + phoneHash;
                             const textarea = document.getElementById(textareaId);
+                            textarea.dataset.revealed = "1";
                             textarea.value = data.session;
                             textarea.focus();
                             textarea.select();
                             textarea.setSelectionRange(0, 99999);
-                            
+
                             let isCopied = false;
                             try {
                                 if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -579,22 +637,26 @@ function renderMainHtml() {
                                     isCopied = true;
                                 }
                             } catch (e) {}
-                            
+
                             if (!isCopied) {
                                 try {
                                     isCopied = document.execCommand("copy");
                                 } catch (e) {}
                             }
-                            
+
                             btn.innerText = isCopied ? "已复制!" : "已显示";
                             btn.style.background = '#34c759';
                             btn.style.color = '#fff';
-                            setTimeout(() => { 
-                                btn.innerText = originalText; 
+                            setTimeout(() => {
+                                btn.innerText = originalText;
                                 btn.style.background = '#e5e5ea';
                                 btn.style.color = '#1c1c1e';
                                 btn.disabled = false;
                                 textarea.value = "••••••••••••••••••••••••••••••••";
+                                delete textarea.dataset.revealed;
+                                if (pendingAccountsRefresh) {
+                                    refreshAccounts();
+                                }
                             }, 5000);
                         } else {
                             alert("❌ 获取失败: " + data.error);
@@ -611,16 +673,16 @@ function renderMainHtml() {
                 function downloadBackup() {
                     const pwd = prompt("请输入密码以确认备份：");
                     if (!pwd) return;
-                    
+
                     const form = document.createElement('form');
                     form.method = 'POST';
                     form.action = '/api/backup';
-                    
+
                     const input = document.createElement('input');
                     input.type = 'hidden';
                     input.name = 'password';
                     input.value = pwd;
-                    
+
                     form.appendChild(input);
                     document.body.appendChild(form);
                     form.submit();
@@ -661,7 +723,7 @@ function renderMainHtml() {
                 document.addEventListener('submit', async function(e) {
                     const form = e.target;
                     if (form.classList.contains('normal-form')) return;
-                    
+
                     const confirmMsg = form.getAttribute('data-confirm');
                     if (confirmMsg && !confirm(confirmMsg)) {
                         e.preventDefault();
@@ -672,7 +734,7 @@ function renderMainHtml() {
                     const submitBtn = form.querySelector('button[type="submit"]');
                     const originalHTML = submitBtn.innerHTML;
                     const originalBg = submitBtn.style.background;
-                    
+
                     submitBtn.innerHTML = '⏳...';
                     submitBtn.disabled = true;
 
@@ -683,11 +745,17 @@ function renderMainHtml() {
                             headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
                             body: formData
                         });
-                        
+
                         const contentType = response.headers.get("content-type");
                         if (contentType && contentType.indexOf("application/json") !== -1) {
                             const resData = await response.json();
-                            
+
+                            if (response.status === 401) {
+                                alert("❌ " + (resData.error || "登录已过期，请刷新页面重新登录"));
+                                location.reload();
+                                return;
+                            }
+
                             if (form.action.includes('/get-tg-code')) {
                                 if (resData.success) {
                                     alert("📩 最新验证码消息:\\n\\n" + resData.message);
@@ -696,12 +764,15 @@ function renderMainHtml() {
                                 }
                                 submitBtn.innerHTML = originalHTML;
                                 submitBtn.disabled = false;
-                                return; 
+                                return;
                             }
 
                             if (form.id === 'form-phone' || form.id === 'form-code' || form.id === 'form-password' || form.id === 'form-session') {
                                 if (!resData.success) {
                                     if (resData.needPassword) {
+                                        if (resData.loginId) {
+                                            document.getElementById('login-id-password').value = resData.loginId;
+                                        }
                                         document.getElementById('login-step-2').style.display = 'none';
                                         document.getElementById('login-step-3').style.display = 'block';
                                     } else {
@@ -712,6 +783,10 @@ function renderMainHtml() {
                                     return;
                                 } else {
                                     if (form.id === 'form-phone') {
+                                        if (resData.loginId) {
+                                            document.getElementById('login-id-code').value = resData.loginId;
+                                            document.getElementById('login-id-password').value = resData.loginId;
+                                        }
                                         document.getElementById('login-step-1').style.display = 'none';
                                         document.getElementById('login-step-2').style.display = 'block';
                                         submitBtn.innerHTML = originalHTML;
@@ -721,6 +796,8 @@ function renderMainHtml() {
                                         document.getElementById('login-step-1').style.display = 'block';
                                         document.getElementById('login-step-2').style.display = 'none';
                                         document.getElementById('login-step-3').style.display = 'none';
+                                        document.getElementById('login-id-code').value = '';
+                                        document.getElementById('login-id-password').value = '';
                                         form.reset();
                                         if(document.getElementById('form-phone')) document.getElementById('form-phone').reset();
                                         alert("✅ 登录成功！");
@@ -730,12 +807,16 @@ function renderMainHtml() {
                             } else {
                                 if (!resData.success) {
                                     alert("❌ 操作失败: " + (resData.error || "未知错误"));
+                                    submitBtn.innerHTML = originalHTML;
+                                    submitBtn.style.background = originalBg;
+                                    submitBtn.disabled = false;
+                                    return;
                                 }
                             }
                         }
-                        
-                        await refreshAccounts();
-                        
+
+                        await refreshAccounts(true);
+
                         submitBtn.innerHTML = '✅';
                         submitBtn.style.background = '#34c759';
                         submitBtn.style.color = '#fff';
@@ -754,24 +835,39 @@ function renderMainHtml() {
                     }
                 });
 
-                async function refreshAccounts() {
+                async function refreshAccounts(force = false) {
                     try {
                         const elAcc = document.getElementById('accounts-container');
                         const elBots = document.getElementById('bots-container');
-                        if (document.activeElement && (elAcc.contains(document.activeElement) || elBots.contains(document.activeElement))) {
-                            return;
+
+                        if (elAcc) {
+                            if (!force && isContainerBusy(elAcc)) {
+                                pendingAccountsRefresh = true;
+                            } else {
+                                const resAcc = await fetch('/api/accounts-html');
+                                if (resAcc.ok) {
+                                    const htmlAcc = await resAcc.text();
+                                    if (elAcc.innerHTML !== htmlAcc) {
+                                        elAcc.innerHTML = htmlAcc;
+                                    }
+                                    pendingAccountsRefresh = false;
+                                }
+                            }
                         }
 
-                        const resAcc = await fetch('/api/accounts-html');
-                        const htmlAcc = await resAcc.text();
-                        if (elAcc && elAcc.innerHTML !== htmlAcc) {
-                            elAcc.innerHTML = htmlAcc;
-                        }
-
-                        const resBots = await fetch('/api/bots-html');
-                        const htmlBots = await resBots.text();
-                        if (elBots && elBots.innerHTML !== htmlBots) {
-                            elBots.innerHTML = htmlBots;
+                        if (elBots) {
+                            if (!force && isContainerBusy(elBots)) {
+                                pendingBotsRefresh = true;
+                            } else {
+                                const resBots = await fetch('/api/bots-html');
+                                if (resBots.ok) {
+                                    const htmlBots = await resBots.text();
+                                    if (elBots.innerHTML !== htmlBots) {
+                                        elBots.innerHTML = htmlBots;
+                                    }
+                                    pendingBotsRefresh = false;
+                                }
+                            }
                         }
                     } catch (e) {}
                 }

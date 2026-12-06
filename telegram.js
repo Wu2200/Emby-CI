@@ -5,6 +5,7 @@ const {
     maskPhone,
     loadData,
     saveData,
+    updateBotAccountState,
     getDeviceConfig,
     getNextRandomTime,
     getRetryTime,
@@ -25,7 +26,7 @@ function randomDelay(minMs, maxMs) {
 
 function solveMathExpression(text, options) {
     if (!text || !options || options.length === 0) return null;
-    
+
     const normalized = text
         .replace(/＋/g, '+')
         .replace(/[－—–]/g, '-')
@@ -149,14 +150,14 @@ async function getBestAnswer(base64Image, questionText, options, aiSettings, bot
 
     addLog(`[🤖 ${botName}] 🚀 正在向模型 [${models.join(', ')}] 发送并发请求...`);
 
-    const promises = models.map(model => 
+    const promises = models.map(model =>
         callModel(aiEndpoint, aiKey, model, base64Image, questionText, options, 22000)
-        .then(ans => ({ model, ans, success: true }))
-        .catch(err => ({ model, err: err.message, success: false }))
+            .then(ans => ({ model, ans, success: true }))
+            .catch(err => ({ model, err: err.message, success: false }))
     );
 
     const results = await Promise.all(promises);
-    
+
     results.forEach(r => {
         if (r.success) {
             addLog(`[🤖 ${botName}] 💬 模型 [${r.model}] 返回: ${r.ans}`);
@@ -207,15 +208,19 @@ async function getBestAnswer(base64Image, questionText, options, aiSettings, bot
 
 async function clickButtonByKeywords(client, peer, message, keywords, botName) {
     if (!message.replyMarkup || !message.replyMarkup.rows) return { clicked: false, popupText: "" };
-    
+
     for (const row of message.replyMarkup.rows) {
         for (const button of row.buttons) {
             if (button.text) {
                 for (const kw of keywords) {
                     if (button.text.includes(kw)) {
+                        if (!button.data) {
+                            addLog(`[🤖 ${botName}] ⚠️ 按钮 [${button.text}] 非回调按钮，跳过`);
+                            continue;
+                        }
                         addLog(`[🤖 ${botName}] 👉 匹配到按钮: [${button.text}]，正在模拟点击...`);
                         let popupText = "";
-                        
+
                         try {
                             let result = await client.invoke(new Api.messages.GetBotCallbackAnswer({
                                 peer: peer,
@@ -228,14 +233,15 @@ async function clickButtonByKeywords(client, peer, message, keywords, botName) {
                             } else {
                                 addLog(`[🤖 ${botName}] ✅ 按钮已点击`);
                             }
+                            return { clicked: true, popupText: popupText };
                         } catch (e) {
                             if (e.message && (e.message.includes("BOT_RESPONSE_TIMEOUT") || e.message.includes("TIMEOUT"))) {
                                 addLog(`[🤖 ${botName}] ✅ 按钮已点击`);
-                            } else {
-                                addLog(`[🤖 ${botName}] ⚠️ 点击异常: ${e.message}`);
+                                return { clicked: true, popupText: "" };
                             }
+                            addLog(`[🤖 ${botName}] ⚠️ 点击异常: ${e.message}`);
+                            return { clicked: false, popupText: "" };
                         }
-                        return { clicked: true, popupText: popupText }; 
                     }
                 }
             }
@@ -258,15 +264,16 @@ async function executeStepList(client, botEntity, steps, maskedPhone, displayNam
     let latestHandledMsgId = 0;
     let forceSuccess = false;
     let finalResultText = "";
+    let hasStepFailure = false;
 
     const waitForBotResponse = async (lastMsgId, lastText, lastMarkupStr, timeoutMs = 15000) => {
         let startTime = Date.now();
         while (Date.now() - startTime < timeoutMs) {
             if (forceSuccess) return null;
-            await sleep(1000); 
+            await sleep(1000);
             let checkMsgs = await client.getMessages(botEntity, { limit: 5 });
             let latestBotMsg = checkMsgs.find(m => !m.out);
-            
+
             if (latestBotMsg) {
                 const currentMarkupStr = latestBotMsg.replyMarkup ? JSON.stringify(latestBotMsg.replyMarkup) : "";
                 const isNewMessage = latestBotMsg.id > lastMsgId;
@@ -287,53 +294,58 @@ async function executeStepList(client, botEntity, steps, maskedPhone, displayNam
     for (let i = 0; i < steps.length; i++) {
         if (forceSuccess) break;
         const step = steps[i];
-        
+
         if (step.type === 'send' || step.type === 'send_delete') {
             await randomDelay(2000, 4000);
             const isDelete = (step.type === 'send_delete');
             addLog(`[🤖 ${displayName}] 🚀 [${maskedPhone}] ${taskName}发送: ${step.text}${isDelete ? ' 将在 30 秒后撤回' : ''}`);
-            
-            let messagesBefore = await client.getMessages(botEntity, { limit: 5 });
-            let lastBotMsgBefore = messagesBefore.find(m => !m.out);
-            let lastMsgId = lastBotMsgBefore ? lastBotMsgBefore.id : 0;
-            let lastText = lastBotMsgBefore ? lastBotMsgBefore.text : "";
-            let lastMarkupStr = (lastBotMsgBefore && lastBotMsgBefore.replyMarkup) ? JSON.stringify(lastBotMsgBefore.replyMarkup) : "";
 
-            let startTime = Date.now();
-            let sentMsg = await client.sendMessage(botEntity, { message: step.text });
-            
-            let response = await waitForBotResponse(lastMsgId, lastText, lastMarkupStr, 25000);
-            if (response) {
-                finalResultText = response.text;
-            } else {
-                finalResultText = "";
-            }
+            try {
+                let messagesBefore = await client.getMessages(botEntity, { limit: 5 });
+                let lastBotMsgBefore = messagesBefore.find(m => !m.out);
+                let lastMsgId = lastBotMsgBefore ? lastBotMsgBefore.id : 0;
+                let lastText = lastBotMsgBefore ? lastBotMsgBefore.text : "";
+                let lastMarkupStr = (lastBotMsgBefore && lastBotMsgBefore.replyMarkup) ? JSON.stringify(lastBotMsgBefore.replyMarkup) : "";
 
-            if (isDelete) {
-                let elapsed = Date.now() - startTime;
-                if (elapsed < 30000) {
-                    await sleep(30000 - elapsed);
+                let startTime = Date.now();
+                let sentMsg = await client.sendMessage(botEntity, { message: step.text });
+
+                let response = await waitForBotResponse(lastMsgId, lastText, lastMarkupStr, 25000);
+                if (response) {
+                    finalResultText = response.text;
+                } else {
+                    finalResultText = "";
                 }
-                try {
-                    if (sentMsg && sentMsg.id) {
-                        await client.deleteMessages(botEntity, [sentMsg.id], { revoke: true });
-                        addLog(`[🤖 ${displayName}] 🗑️ [${maskedPhone}] 已成功撤回发送的消息: ${step.text}`);
+
+                if (isDelete) {
+                    let elapsed = Date.now() - startTime;
+                    if (elapsed < 30000) {
+                        await sleep(30000 - elapsed);
                     }
-                } catch (delErr) {
-                    addLog(`[🤖 ${displayName}] ⚠️ 撤回消息失败: ${delErr.message}`);
+                    try {
+                        if (sentMsg && sentMsg.id) {
+                            await client.deleteMessages(botEntity, [sentMsg.id], { revoke: true });
+                            addLog(`[🤖 ${displayName}] 🗑️ [${maskedPhone}] 已成功撤回发送的消息: ${step.text}`);
+                        }
+                    } catch (delErr) {
+                        addLog(`[🤖 ${displayName}] ⚠️ 撤回消息失败: ${delErr.message}`);
+                    }
                 }
+            } catch (sendErr) {
+                hasStepFailure = true;
+                addLog(`[🤖 ${displayName}] ❌ [${maskedPhone}] 发送消息失败: ${sendErr.message}`);
             }
-        } 
+        }
         else if (step.type === 'click') {
             await randomDelay(1500, 2500);
             let messages = await client.getMessages(botEntity, { limit: 5 });
-            let lastBotMsg = messages.find(m => !m.out); 
+            let lastBotMsg = messages.find(m => !m.out);
 
             if (lastBotMsg) {
                 latestHandledMsgId = Math.max(latestHandledMsgId, lastBotMsg.id);
                 let keywords = step.text.split(',').map(k => k.trim()).filter(k => k);
                 let clickRes = await clickButtonByKeywords(client, botEntity, lastBotMsg, keywords, displayName);
-                
+
                 if (!clickRes.clicked) {
                     addLog(`[🤖 ${displayName}] ℹ️ [${maskedPhone}] 未找到匹配的按钮 [${step.text}]，跳过此步。`);
                 } else {
@@ -420,42 +432,50 @@ async function executeStepList(client, botEntity, steps, maskedPhone, displayNam
                         await randomDelay(1500, 3000);
                         addLog(`[🤖 ${displayName}] 🎯 选定答案: [${bestAns}]，正在模拟点击...`);
                         let clickRes = await clickButtonByKeywords(client, botEntity, lastBotMsg, [bestAns], displayName);
-                        
-                        let matchedPopup = false;
-                        if (clickRes.popupText && checkKeywords && checkKeywords.trim() !== "") {
-                            const kws = checkKeywords.split(',').map(k => k.trim()).filter(k => k);
-                            if (kws.length > 0 && kws.some(kw => clickRes.popupText.includes(kw))) {
-                                matchedPopup = true;
-                            }
-                        }
 
-                        if (matchedPopup) {
-                            addLog(`[🤖 ${displayName}] 🎯 弹窗回复匹配到检测关键词，立即判定成功。`);
-                            finalResultText = clickRes.popupText;
-                            forceSuccess = true;
-                            break;
+                        if (!clickRes.clicked) {
+                            hasStepFailure = true;
+                            addLog(`[🤖 ${displayName}] ❌ 未能点击验证选项 [${bestAns}]`);
                         } else {
-                            let lastMsgId = lastBotMsg.id;
-                            let lastText = lastBotMsg.text;
-                            let lastMarkupStr = JSON.stringify(lastBotMsg.replyMarkup);
+                            let matchedPopup = false;
+                            if (clickRes.popupText && checkKeywords && checkKeywords.trim() !== "") {
+                                const kws = checkKeywords.split(',').map(k => k.trim()).filter(k => k);
+                                if (kws.length > 0 && kws.some(kw => clickRes.popupText.includes(kw))) {
+                                    matchedPopup = true;
+                                }
+                            }
 
-                            let response = await waitForBotResponse(lastMsgId, lastText, lastMarkupStr, 25000);
-                            if (response) {
-                                finalResultText = response.text;
-                            } else if (clickRes.popupText) {
-                                addLog(`[🤖 ${displayName}] ℹ️ 未收到新消息，使用弹窗回复作为检测文本。`);
+                            if (matchedPopup) {
+                                addLog(`[🤖 ${displayName}] 🎯 弹窗回复匹配到检测关键词，立即判定成功。`);
                                 finalResultText = clickRes.popupText;
+                                forceSuccess = true;
+                                break;
                             } else {
-                                finalResultText = "";
+                                let lastMsgId = lastBotMsg.id;
+                                let lastText = lastBotMsg.text;
+                                let lastMarkupStr = JSON.stringify(lastBotMsg.replyMarkup);
+
+                                let response = await waitForBotResponse(lastMsgId, lastText, lastMarkupStr, 25000);
+                                if (response) {
+                                    finalResultText = response.text;
+                                } else if (clickRes.popupText) {
+                                    addLog(`[🤖 ${displayName}] ℹ️ 未收到新消息，使用弹窗回复作为检测文本。`);
+                                    finalResultText = clickRes.popupText;
+                                } else {
+                                    finalResultText = "";
+                                }
                             }
                         }
                     } else {
+                        hasStepFailure = true;
                         addLog(`[🤖 ${displayName}] ❌ 未能得出有效答案`);
                     }
                 } else {
-                    addLog(`[🤖 ${displayName}] ⚠️ 验证选项不足，跳过识别`);
+                    hasStepFailure = true;
+                    addLog(`[🤖 ${displayName}] ⚠️ 验证选项不足，无法完成识别`);
                 }
             } else {
+                hasStepFailure = true;
                 addLog(`[🤖 ${displayName}] ⚠️ 未找到包含按钮的最新消息，无法执行验证识别`);
             }
         }
@@ -463,7 +483,7 @@ async function executeStepList(client, botEntity, steps, maskedPhone, displayNam
             addLog(`[🤖 ${displayName}] ⏳ [${maskedPhone}] 正在请求小程序鉴权数据...`);
             try {
                 let targetWebAppUrl = step.type === 'webapp' ? step.webAppUrl : step.config.webAppUrl;
-                
+
                 const themeParams = new Api.DataJSON({
                     data: JSON.stringify({
                         "bg_color": "#ffffff",
@@ -491,18 +511,18 @@ async function executeStepList(client, botEntity, steps, maskedPhone, displayNam
                     url: targetWebAppUrl,
                     themeParams: themeParams
                 }));
-                
+
                 if (webViewResult && webViewResult.url) {
                     let tgWebAppDataEncoded = "";
                     let tgWebAppDataDecoded = "";
                     const match = webViewResult.url.match(/tgWebAppData=([^&]+)/);
-                    
+
                     if (match && match[1]) {
                         tgWebAppDataEncoded = match[1];
                         tgWebAppDataDecoded = decodeURIComponent(match[1]);
-                        
+
                         addLog(`[🤖 ${displayName}] ✅ [${maskedPhone}] 成功获取动态鉴权数据!`);
-                        
+
                         let fetchOptions = {};
                         let apiUrl = "";
 
@@ -510,7 +530,7 @@ async function executeStepList(client, botEntity, steps, maskedPhone, displayNam
                             const replaceVars = (obj) => {
                                 if (typeof obj === 'string') {
                                     return obj.replace(/\{\{tgWebAppData\}\}/g, tgWebAppDataEncoded)
-                                              .replace(/\{\{tgWebAppData_decoded\}\}/g, tgWebAppDataDecoded);
+                                        .replace(/\{\{tgWebAppData_decoded\}\}/g, tgWebAppDataDecoded);
                                 } else if (Array.isArray(obj)) {
                                     return obj.map(replaceVars);
                                 } else if (typeof obj === 'object' && obj !== null) {
@@ -544,17 +564,40 @@ async function executeStepList(client, botEntity, steps, maskedPhone, displayNam
                                 body: JSON.stringify({ action: 'checkin', tgWebAppData: tgWebAppDataDecoded })
                             };
                         }
-                        
-                        await randomDelay(2000, 4000);
-                        const response = await fetch(apiUrl, fetchOptions);
-                        const resText = await response.text();
-                        finalResultText = resText;
-                        addLog(`[🤖 ${displayName}] 🎁 [${maskedPhone}] 小程序返回: ${resText.substring(0, 150)}`);
+
+                        if (!apiUrl) {
+                            hasStepFailure = true;
+                            addLog(`[🤖 ${displayName}] ❌ [${maskedPhone}] 小程序接口地址为空`);
+                        } else {
+                            await randomDelay(2000, 4000);
+                            const controller = new AbortController();
+                            const timeoutId = setTimeout(() => controller.abort(), 20000);
+                            fetchOptions.signal = controller.signal;
+                            let response;
+                            try {
+                                response = await fetch(apiUrl, fetchOptions);
+                            } finally {
+                                clearTimeout(timeoutId);
+                            }
+                            const resText = await response.text();
+                            finalResultText = resText;
+                            if (!response.ok) {
+                                hasStepFailure = true;
+                                addLog(`[🤖 ${displayName}] ⚠️ [${maskedPhone}] 小程序返回异常状态 HTTP ${response.status}: ${resText.substring(0, 150)}`);
+                            } else {
+                                addLog(`[🤖 ${displayName}] 🎁 [${maskedPhone}] 小程序返回: ${resText.substring(0, 150)}`);
+                            }
+                        }
                     } else {
+                        hasStepFailure = true;
                         addLog(`[🤖 ${displayName}] ❌ [${maskedPhone}] 无法从返回 URL 中提取 tgWebAppData`);
                     }
+                } else {
+                    hasStepFailure = true;
+                    addLog(`[🤖 ${displayName}] ❌ [${maskedPhone}] 未获取到小程序授权地址`);
                 }
             } catch (e) {
+                hasStepFailure = true;
                 addLog(`[🤖 ${displayName}] ❌ [${maskedPhone}] 小程序请求失败: ${e.message}`);
             }
         }
@@ -564,16 +607,14 @@ async function executeStepList(client, botEntity, steps, maskedPhone, displayNam
         await markHistoryAsRead(client, botEntity, latestHandledMsgId);
     }
 
-    let isSuccess = true;
+    let isSuccess = false;
     if (forceSuccess) {
         isSuccess = true;
+    } else if (checkKeywords && checkKeywords.trim() !== "") {
+        const kws = checkKeywords.split(',').map(k => k.trim()).filter(k => k);
+        isSuccess = kws.length > 0 ? kws.some(kw => finalResultText.includes(kw)) : !hasStepFailure;
     } else {
-        if (checkKeywords && checkKeywords.trim() !== "") {
-            const kws = checkKeywords.split(',').map(k => k.trim()).filter(k => k);
-            if (kws.length > 0) {
-                isSuccess = kws.some(kw => finalResultText.includes(kw));
-            }
-        }
+        isSuccess = !hasStepFailure;
     }
 
     return { isSuccess, finalResultText };
@@ -646,19 +687,19 @@ async function runCheckinForAccount(accountPhone, isManual = false, targetBotUse
 
     const now = Date.now();
     let botsToRun = data.bots.filter(b => b.enabledAccounts && b.enabledAccounts.includes(accountPhone));
-    
+
     if (targetBotUsername) {
         botsToRun = botsToRun.filter(b => b.username === targetBotUsername);
-    } else if (isManual) {
-    } else {
+    } else if (!isManual) {
         botsToRun = botsToRun.filter(b => {
             const state = b.states && b.states[accountPhone];
             const nextRunTime = state ? state.nextRunTime : 0;
             return now >= nextRunTime;
         });
     }
-    
-    if (botsToRun.length === 0) {
+
+    const botUsernamesToRun = botsToRun.map(b => b.username);
+    if (botUsernamesToRun.length === 0) {
         runningAccounts.delete(accountPhone);
         return;
     }
@@ -673,7 +714,7 @@ async function runCheckinForAccount(accountPhone, isManual = false, targetBotUse
     const deviceConf = getDeviceConfig(account.phone);
     addLog(`📱 [${maskedPhone}] 开始执行任务，当前设备环境: ${deviceConf.deviceModel}`);
     const client = new TelegramClient(new StringSession(account.session), apiId, data.settings.apiHash, deviceConf);
-    
+
     try {
         await client.connect();
         try {
@@ -681,16 +722,32 @@ async function runCheckinForAccount(accountPhone, isManual = false, targetBotUse
         } catch (e) {}
         addLog(`✅ [${maskedPhone}] Telegram 连接成功！`);
 
-        for (let bIdx = 0; bIdx < botsToRun.length; bIdx++) {
+        for (let bIdx = 0; bIdx < botUsernamesToRun.length; bIdx++) {
             if (bIdx > 0) {
                 await randomDelay(3000, 6000);
             }
 
-            const botObj = botsToRun[bIdx];
+            data = loadData();
+            const currentAcc = data.accounts.find(a => a.phone === accountPhone);
+            const botObj = data.bots.find(b => b.username === botUsernamesToRun[bIdx]);
+            if (!currentAcc || !botObj || !botObj.enabledAccounts || !botObj.enabledAccounts.includes(accountPhone)) {
+                continue;
+            }
+
             const botUsername = botObj.username;
-            const displayName = botObj.name; 
-            const state = botObj.states[accountPhone];
+            const displayName = botObj.name;
             const checkinInterval = botObj.checkinIntervalDays || 1;
+            const state = {
+                nextRunTime: getNextRandomTime(checkinInterval),
+                retryCount: 0,
+                todayRetryCount: 0,
+                lastRetryDate: "",
+                lastStatus: 'pending',
+                lastSuccessTime: 0,
+                lastRenewDate: "",
+                lastRenewStatus: 'pending',
+                ...((botObj.states && botObj.states[accountPhone]) || {})
+            };
 
             const todayBj = getBjDateString();
             if (state.lastRetryDate !== todayBj) {
@@ -709,10 +766,10 @@ async function runCheckinForAccount(accountPhone, isManual = false, targetBotUse
                 addLog(`[🤖 ${displayName}] ❌ [${maskedPhone}] 无法找到机器人 ${botUsername}。`);
                 state.todayRetryCount = (state.todayRetryCount || 0) + 1;
                 state.lastStatus = 'fail';
-                
+
                 const nowBjTime = new Date(Date.now() + 8 * 60 * 60 * 1000);
                 const isAfter2330Bj = (nowBjTime.getUTCHours() === 23 && nowBjTime.getUTCMinutes() >= 30);
-                
+
                 if (state.todayRetryCount >= 2 || isAfter2330Bj) {
                     state.retryCount = 0;
                     state.nextRunTime = getNextRandomTime(checkinInterval);
@@ -720,31 +777,28 @@ async function runCheckinForAccount(accountPhone, isManual = false, targetBotUse
                     state.retryCount = 0;
                     state.nextRunTime = getRetryTime();
                 }
-                
-                data = loadData();
-                let botIndex = data.bots.findIndex(b => b.username === botUsername);
-                if (botIndex !== -1) {
-                    data.bots[botIndex].states[accountPhone] = state;
-                    saveData(data);
-                }
-                
+
+                updateBotAccountState(botUsername, accountPhone, (latestState) => {
+                    Object.assign(latestState, state);
+                });
+
                 const nextTimeStr = new Date(state.nextRunTime).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false });
                 addLog(`[🤖 ${displayName}] 📅 [${maskedPhone}] 下次执行时间已设定为: ${nextTimeStr}`);
-                continue; 
+                continue;
             }
 
             const lastSuccessBj = state.lastSuccessTime ? getBjDateString(state.lastSuccessTime) : "";
-            let isCheckinSuccess = (todayBj === lastSuccessBj);
+            let isCheckinSuccess = !isManual && (todayBj === lastSuccessBj);
             let skipCheckinSteps = isCheckinSuccess;
 
-            if (!skipCheckinSteps && state.todayRetryCount > 0 && botObj.checkKeywords && botObj.checkKeywords.trim() !== "") {
+            if (!isManual && !skipCheckinSteps && state.todayRetryCount > 0 && botObj.checkKeywords && botObj.checkKeywords.trim() !== "") {
                 try {
                     let preCheckMessages = await client.getMessages(botEntity, { limit: 5 });
                     let lastOutMsg = preCheckMessages.find(m => m.out);
                     if (lastOutMsg) {
                         let botReplies = preCheckMessages.filter(m => !m.out && m.id > lastOutMsg.id);
                         const kws = botObj.checkKeywords.split(',').map(k => k.trim()).filter(k => k);
-                        
+
                         const nowBj = new Date(Date.now() + 8 * 60 * 60 * 1000);
                         const todayStartBjMs = Date.UTC(nowBj.getUTCFullYear(), nowBj.getUTCMonth(), nowBj.getUTCDate(), 0, 0, 0);
                         const todayStartMs = todayStartBjMs - 8 * 60 * 60 * 1000;
@@ -773,12 +827,9 @@ async function runCheckinForAccount(accountPhone, isManual = false, targetBotUse
             if (!isManual && state.todayRetryCount >= 2) {
                 addLog(`[🤖 ${displayName}] ⚠️ 今日已达到重试上限(2次)，推迟至明日再次尝试。`);
                 state.nextRunTime = getNextRandomTime(1);
-                data = loadData();
-                let botIndex = data.bots.findIndex(b => b.username === botUsername);
-                if (botIndex !== -1) {
-                    data.bots[botIndex].states[accountPhone] = state;
-                    saveData(data);
-                }
+                updateBotAccountState(botUsername, accountPhone, (latestState) => {
+                    Object.assign(latestState, state);
+                });
                 const nextTimeStr = new Date(state.nextRunTime).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false });
                 addLog(`[🤖 ${displayName}] 📅 [${maskedPhone}] 下次执行时间已设定为: ${nextTimeStr}`);
                 continue;
@@ -792,7 +843,7 @@ async function runCheckinForAccount(accountPhone, isManual = false, targetBotUse
                 } else {
                     addLog(`[🤖 ${displayName}] 🚀 开始执行签到 重试...`);
                 }
-                const checkinResult = await executeStepList(client, botEntity, botObj.steps, maskedPhone, displayName, botObj.checkKeywords, deviceConf, "签到");
+                const checkinResult = await executeStepList(client, botEntity, botObj.steps || [], maskedPhone, displayName, botObj.checkKeywords, deviceConf, "签到");
                 isCheckinSuccess = checkinResult.isSuccess;
             }
 
@@ -810,8 +861,8 @@ async function runCheckinForAccount(accountPhone, isManual = false, targetBotUse
                     state.nextRunTime = getNextRandomTime(checkinInterval);
                     addLog(`[🤖 ${displayName}] ❌ 签到在 23:30 后失败，跳过重试并推迟。`);
                 } else {
-                    state.retryCount = 0; 
-                    state.nextRunTime = getRetryTime(); 
+                    state.retryCount = 0;
+                    state.nextRunTime = getRetryTime();
                     addLog(`[🤖 ${displayName}] ❌ 签到失败，已安排重试。`);
                 }
             } else {
@@ -835,7 +886,7 @@ async function runCheckinForAccount(accountPhone, isManual = false, targetBotUse
                     addLog(`[🤖 ${displayName}] 🔄 [${maskedPhone}] 满足续费条件(距上次续费 ${daysSinceRenew} 天 / 设定周期 ${renewInterval} 天)，开始执行自动续费...`);
                     await randomDelay(2500, 4500);
                     const renewResult = await executeStepList(client, botEntity, botObj.renewSteps, maskedPhone, displayName, botObj.checkKeywords, deviceConf, "续费");
-                    
+
                     if (renewResult.isSuccess) {
                         state.lastRenewDate = todayBj;
                         state.lastRenewStatus = 'success';
@@ -864,42 +915,41 @@ async function runCheckinForAccount(accountPhone, isManual = false, targetBotUse
                     }
                 }
             }
-            
-            data = loadData();
-            let botIndex = data.bots.findIndex(b => b.username === botUsername);
-            if (botIndex !== -1) {
-                data.bots[botIndex].states[accountPhone] = state;
-                saveData(data);
-            }
-            
+
+            updateBotAccountState(botUsername, accountPhone, (latestState) => {
+                Object.assign(latestState, state);
+            });
+
             const nextTimeStr = new Date(state.nextRunTime).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false });
             addLog(`[🤖 ${displayName}] 📅 [${maskedPhone}] 下次执行时间已设定为: ${nextTimeStr}`);
         }
 
-        await simulateBrowseChannelOrIdle(client, maskedPhone, 300000);
+        if (!targetBotUsername) {
+            await simulateBrowseChannelOrIdle(client, maskedPhone, 300000);
+        } else {
+            addLog(`⚡ [${maskedPhone}] 单机器人测试完成，跳过 5 分钟在线浏览。`);
+        }
 
     } catch (error) {
         addLog(`❌ [${maskedPhone}] 运行出错: ${error.message}`);
         const errStr = String(error.message || error);
-        data = loadData();
-        if (errStr.includes("AUTH_KEY_UNREGISTERED") || errStr.includes("USER_DEACTIVATED") || errStr.includes("SESSION_REVOKED") || errStr.includes("PHONE_NUMBER_BANNED")) {
+        const isBannedOrRevoked = errStr.includes("AUTH_KEY_UNREGISTERED") || errStr.includes("USER_DEACTIVATED") || errStr.includes("SESSION_REVOKED") || errStr.includes("PHONE_NUMBER_BANNED");
+        const nextTime = isBannedOrRevoked ? (Date.now() + 24 * 60 * 60 * 1000) : getRetryTime();
+
+        if (isBannedOrRevoked) {
             addLog(`🚨 [${maskedPhone}] 检测到账号已被封禁或 Session 已失效，已自动推迟该账号所有任务 24 小时。`);
-            const longNextTime = Date.now() + 24 * 60 * 60 * 1000;
-            data.bots.forEach(b => {
-                if (b.states && b.states[accountPhone]) {
-                    b.states[accountPhone].nextRunTime = longNextTime;
-                    b.states[accountPhone].lastStatus = 'fail';
-                }
-            });
-            saveData(data);
-        } else {
-            const retryTime = getRetryTime();
-            data.bots.forEach(b => {
-                if (b.states && b.states[accountPhone]) {
-                    b.states[accountPhone].nextRunTime = retryTime;
-                    b.states[accountPhone].lastStatus = 'fail';
-                }
-            });
+        }
+
+        data = loadData();
+        let updated = false;
+        data.bots.forEach(b => {
+            if (b.states && b.states[accountPhone]) {
+                b.states[accountPhone].nextRunTime = nextTime;
+                b.states[accountPhone].lastStatus = 'fail';
+                updated = true;
+            }
+        });
+        if (updated) {
             saveData(data);
         }
     } finally {
@@ -951,33 +1001,18 @@ async function runRenewForAccount(accountPhone, targetBotUsername) {
         await client.connect();
         const botEntity = await client.getEntity(botObj.username);
         const renewResult = await executeStepList(client, botEntity, botObj.renewSteps, maskedPhone, botObj.name, botObj.checkKeywords, deviceConf, "续费测试");
-        
+
         const todayBj = getBjDateString();
-        data = loadData();
-        let bIdx = data.bots.findIndex(b => b.username === botObj.username);
-        if (bIdx !== -1) {
-            if (!data.bots[bIdx].states[accountPhone]) {
-                data.bots[bIdx].states[accountPhone] = {
-                    nextRunTime: getNextRandomTime(data.bots[bIdx].checkinIntervalDays || 1),
-                    retryCount: 0,
-                    todayRetryCount: 0,
-                    lastRetryDate: "",
-                    lastStatus: 'pending',
-                    lastSuccessTime: 0,
-                    lastRenewDate: "",
-                    lastRenewStatus: 'pending'
-                };
-            }
+        updateBotAccountState(botObj.username, accountPhone, (latestState) => {
             if (renewResult.isSuccess) {
-                data.bots[bIdx].states[accountPhone].lastRenewDate = todayBj;
-                data.bots[bIdx].states[accountPhone].lastRenewStatus = 'success';
+                latestState.lastRenewDate = todayBj;
+                latestState.lastRenewStatus = 'success';
                 addLog(`[🤖 ${botObj.name}] 🌟 [${maskedPhone}] 续费测试执行成功，已更新续费日期为: ${todayBj}`);
             } else {
-                data.bots[bIdx].states[accountPhone].lastRenewStatus = 'fail';
+                latestState.lastRenewStatus = 'fail';
                 addLog(`[🤖 ${botObj.name}] ⚠️ [${maskedPhone}] 续费测试未匹配检测关键词或未确认成功`);
             }
-            saveData(data);
-        }
+        });
     } catch (err) {
         addLog(`[🤖 ${botObj.name}] ❌ [${maskedPhone}] 续费测试失败: ${err.message}`);
     } finally {
@@ -1014,7 +1049,7 @@ async function importSessionsFromEnv() {
             await tempClient.connect();
             const me = await tempClient.getMe();
             const phone = "+" + me.phone;
-            
+
             data = loadData();
             if (!data.accounts.find(a => a.phone === phone)) {
                 const devConf = getDeviceConfig(phone);

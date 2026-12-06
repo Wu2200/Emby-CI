@@ -231,11 +231,17 @@ function ensureUniqueDeviceIndices(accounts) {
 
 const dbUrl = process.env.DATABASE_URL || process.env.POSTGRES_URL || "";
 let dbPool = null;
+let dbReady = false;
+let dbWriteQueue = Promise.resolve();
 
 if (dbUrl) {
+    const disableSsl = dbUrl.includes("localhost") ||
+        dbUrl.includes("127.0.0.1") ||
+        dbUrl.includes(".railway.internal") ||
+        dbUrl.includes("sslmode=disable");
     dbPool = new Pool({
         connectionString: dbUrl,
-        ssl: dbUrl.includes("localhost") ? false : { rejectUnauthorized: false },
+        ssl: disableSsl ? false : { rejectUnauthorized: false },
         connectionTimeoutMillis: 10000
     });
     dbPool.on("error", (err) => {
@@ -243,10 +249,23 @@ if (dbUrl) {
     });
 }
 
+function enqueueDbWrite(serializedData) {
+    if (!dbPool || !dbReady) return;
+    dbWriteQueue = dbWriteQueue
+        .then(() => dbPool.query(`
+            INSERT INTO tg_signer_data (id, data, updated_at)
+            VALUES ('main_config', $1, NOW())
+            ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW();
+        `, [serializedData]))
+        .catch((err) => {
+            addLog(`❌ 同步数据至云端数据库失败: ${err.message}`);
+        });
+}
+
 function loadDefaultData() {
-    return { 
-        accounts: [], 
-        bots: [], 
+    return {
+        accounts: [],
+        bots: [],
         settings: { apiId: 2040, apiHash: "b18441a1ff607e10a989891a5462e627" },
         aiSettings: { model1: "", model2: "", model3: "" },
         keepAlive: { url: "", interval: 300, enabled: false }
@@ -305,7 +324,7 @@ function normalizeData(data) {
                 hasMigrated = true;
             }
         });
-        
+
         data.accounts.forEach(acc => {
             delete acc.bots;
         });
@@ -345,7 +364,7 @@ async function initDatabase() {
         return;
     }
     try {
-        addLog("🐘 正在连接云端数据库 (Neon/Supabase)...");
+        addLog("🐘 正在连接云端数据库...");
         await dbPool.query(`
             CREATE TABLE IF NOT EXISTS tg_signer_data (
                 id VARCHAR(64) PRIMARY KEY,
@@ -359,25 +378,31 @@ async function initDatabase() {
             if (cloudData && (Array.isArray(cloudData.accounts) || Array.isArray(cloudData.bots))) {
                 const normalized = normalizeData(cloudData);
                 globalData = normalized.data;
+                dbReady = true;
                 if (normalized.hasMigrated) {
                     saveData(globalData);
+                } else {
+                    try {
+                        const tempFile = dataFile + ".tmp";
+                        fs.writeFileSync(tempFile, JSON.stringify(globalData, null, 2), "utf8");
+                        fs.renameSync(tempFile, dataFile);
+                    } catch (e) {}
                 }
-                try {
-                    fs.writeFileSync(dataFile, JSON.stringify(globalData, null, 2), "utf8");
-                } catch (e) {}
-                addLog("🐘 成功从云端数据库 (Neon/Supabase) 同步并加载数据！");
+                addLog("🐘 成功从云端数据库同步并加载数据！");
                 return;
             }
         }
-        
+
         const localData = loadData();
         await dbPool.query(`
             INSERT INTO tg_signer_data (id, data, updated_at)
             VALUES ('main_config', $1, NOW())
             ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW();
         `, [JSON.stringify(localData)]);
+        dbReady = true;
         addLog("🐘 云端数据库为空，已将本地初始数据成功同步至云端数据库！");
     } catch (err) {
+        dbReady = false;
         addLog(`❌ 云端数据库初始化失败，已降级回本地文件模式: ${err.message}`);
     }
 }
@@ -434,14 +459,11 @@ function applyQuietHoursToDueTasks(data, now = Date.now()) {
 
 function loadData() {
     if (globalData) {
-        if (applyQuietHoursToDueTasks(globalData)) {
-            saveData(globalData);
-        }
         return globalData;
     }
 
     let data = loadDefaultData();
-    
+
     if (fs.existsSync(dataFile)) {
         try {
             const parsed = JSON.parse(fs.readFileSync(dataFile, "utf8"));
@@ -457,8 +479,7 @@ function loadData() {
     const normalized = normalizeData(data);
     globalData = normalized.data;
 
-    const quietHoursChanged = applyQuietHoursToDueTasks(globalData);
-    if (normalized.hasMigrated || quietHoursChanged) {
+    if (normalized.hasMigrated) {
         saveData(globalData);
     }
 
@@ -470,9 +491,10 @@ function saveData(data) {
         ensureUniqueDeviceIndices(data.accounts);
     }
 
+    const serialized = JSON.stringify(data, null, 2);
     const tempFile = dataFile + ".tmp";
     try {
-        fs.writeFileSync(tempFile, JSON.stringify(data, null, 2), "utf8");
+        fs.writeFileSync(tempFile, serialized, "utf8");
         fs.renameSync(tempFile, dataFile);
         globalData = data;
         dataEmitter.emit('dataChanged');
@@ -481,14 +503,59 @@ function saveData(data) {
         addLog(`❌ 保存本地数据失败: ${e.message}`);
     }
 
+    if (dbPool && dbReady) {
+        enqueueDbWrite(JSON.stringify(data));
+    }
+}
+
+function updateBotAccountState(botUsername, accountPhone, updaterFn) {
+    const data = loadData();
+    const accExists = Array.isArray(data.accounts) && data.accounts.some(a => a.phone === accountPhone);
+    if (!accExists) return false;
+
+    const bot = Array.isArray(data.bots) ? data.bots.find(b => b.username === botUsername) : null;
+    if (!bot || !Array.isArray(bot.enabledAccounts) || !bot.enabledAccounts.includes(accountPhone)) {
+        return false;
+    }
+
+    if (!bot.states || typeof bot.states !== 'object') {
+        bot.states = {};
+    }
+    if (!bot.states[accountPhone]) {
+        bot.states[accountPhone] = {
+            nextRunTime: getNextRandomTime(bot.checkinIntervalDays || 1),
+            retryCount: 0,
+            todayRetryCount: 0,
+            lastRetryDate: "",
+            lastStatus: 'pending',
+            lastSuccessTime: 0,
+            lastRenewDate: "",
+            lastRenewStatus: 'pending'
+        };
+    }
+
+    const shouldSave = updaterFn(bot.states[accountPhone], bot, data);
+    if (shouldSave === false) return false;
+
+    saveData(data);
+    return true;
+}
+
+async function flushDatabaseWrites(timeoutMs = 5000) {
+    if (!dbPool) return;
+    await Promise.race([
+        dbWriteQueue,
+        new Promise((resolve) => setTimeout(resolve, timeoutMs))
+    ]);
+}
+
+async function closeDatabase() {
+    await flushDatabaseWrites();
     if (dbPool) {
-        dbPool.query(`
-            INSERT INTO tg_signer_data (id, data, updated_at)
-            VALUES ('main_config', $1, NOW())
-            ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW();
-        `, [JSON.stringify(data)]).catch((err) => {
-            addLog(`❌ 同步数据至云端数据库失败: ${err.message}`);
-        });
+        dbReady = false;
+        try {
+            await dbPool.end();
+        } catch (e) {}
     }
 }
 
@@ -498,14 +565,14 @@ function getNextRandomTime(days = 1) {
     const currentUtc = now.getTime();
     const bjTimeMs = currentUtc + 8 * 60 * 60 * 1000;
     const bjDate = new Date(bjTimeMs);
-    
+
     const targetBjMs = Date.UTC(bjDate.getUTCFullYear(), bjDate.getUTCMonth(), bjDate.getUTCDate() + stepDays);
-    
+
     const minTimeBjMs = targetBjMs + 10 * 60 * 60 * 1000;
     const maxTimeBjMs = targetBjMs + 23.5 * 60 * 60 * 1000;
-    
+
     const randomBjMs = Math.floor(Math.random() * (maxTimeBjMs - minTimeBjMs)) + minTimeBjMs;
-    
+
     return randomBjMs - 8 * 60 * 60 * 1000;
 }
 
@@ -513,7 +580,7 @@ function getRetryTime() {
     const now = Date.now();
     const bjTimeMs = now + 8 * 60 * 60 * 1000;
     const bjDate = new Date(bjTimeMs);
-    
+
     const today2330BjMs = Date.UTC(bjDate.getUTCFullYear(), bjDate.getUTCMonth(), bjDate.getUTCDate(), 23, 30, 0);
     const today2330Ms = today2330BjMs - 8 * 60 * 60 * 1000;
 
@@ -546,6 +613,10 @@ module.exports = {
     getDaysDiffBj,
     loadData,
     saveData,
+    updateBotAccountState,
+    applyQuietHoursToDueTasks,
+    flushDatabaseWrites,
+    closeDatabase,
     getDeviceConfig,
     getNextAvailableDeviceIndex,
     getNextRandomTime,

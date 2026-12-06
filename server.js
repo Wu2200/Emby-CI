@@ -1,6 +1,7 @@
 const express = require("express");
 const http = require("http");
 const https = require("https");
+const crypto = require("crypto");
 const EventEmitter = require("events");
 const { TelegramClient, Api } = require("telegram");
 const { StringSession } = require("telegram/sessions");
@@ -14,8 +15,9 @@ const {
     getPasswordHash,
     loadData,
     saveData,
+    applyQuietHoursToDueTasks,
+    closeDatabase,
     getDeviceConfig,
-    getNextAvailableDeviceIndex,
     getNextRandomTime,
     isBeijingQuietHours,
     defaultSteps,
@@ -37,6 +39,7 @@ const {
 } = require("./telegram");
 
 const app = express();
+app.set("trust proxy", 1);
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 app.use(express.json({ limit: '50mb' }));
 
@@ -67,37 +70,122 @@ console.log = function (...args) {
 };
 
 const port = process.env.PORT || 3000;
-const webPassword = process.env.WEB_PASSWORD || ""; 
+const webPassword = process.env.WEB_PASSWORD || "";
 const aiEndpoint = process.env.AI_ENDPOINT || process.env.OPENAI_BASE_URL || "";
 const aiKey = process.env.AI_KEY || process.env.OPENAI_API_KEY || "";
 
+function safeCompare(a, b) {
+    const hashA = crypto.createHash('sha256').update(String(a || "")).digest();
+    const hashB = crypto.createHash('sha256').update(String(b || "")).digest();
+    return crypto.timingSafeEqual(hashA, hashB);
+}
+
+function parseCookies(cookieHeader) {
+    const result = {};
+    if (!cookieHeader) return result;
+    cookieHeader.split(';').forEach(part => {
+        const idx = part.indexOf('=');
+        if (idx > 0) {
+            const key = part.slice(0, idx).trim();
+            const val = part.slice(idx + 1).trim();
+            try {
+                result[key] = decodeURIComponent(val);
+            } catch (e) {
+                result[key] = val;
+            }
+        }
+    });
+    return result;
+}
+
 let keepAliveTimer = null;
 function startKeepAlive() {
-    if (keepAliveTimer) clearInterval(keepAliveTimer);
+    if (keepAliveTimer) {
+        clearInterval(keepAliveTimer);
+        keepAliveTimer = null;
+    }
     const data = loadData();
     if (data.keepAlive && data.keepAlive.enabled && data.keepAlive.url) {
-        const intervalMs = (data.keepAlive.interval || 300) * 1000;
-        addLog(`🟢 保活机制已启动: 每 ${data.keepAlive.interval} 秒请求一次`);
+        let parsedUrl;
+        try {
+            parsedUrl = new URL(data.keepAlive.url);
+            if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+                addLog("⚠️ 保活地址协议无效，仅支持 http:// 或 https://");
+                return;
+            }
+        } catch (e) {
+            addLog(`⚠️ 保活地址格式无效: ${data.keepAlive.url}`);
+            return;
+        }
+
+        const intervalSec = Math.max(60, parseInt(data.keepAlive.interval) || 300);
+        const intervalMs = intervalSec * 1000;
+        addLog(`🟢 保活机制已启动: 每 ${intervalSec} 秒请求一次`);
         keepAliveTimer = setInterval(() => {
-            const url = data.keepAlive.url;
-            const client = url.startsWith('https') ? https : http;
-            client.get(url, (res) => {
-                res.on('data', () => {}); 
-                res.on('end', () => {});
-            }).on('error', (err) => {});
+            const client = parsedUrl.protocol === 'https:' ? https : http;
+            try {
+                const req = client.get(parsedUrl.toString(), (res) => {
+                    res.on('data', () => {});
+                    res.on('end', () => {});
+                });
+                req.setTimeout(15000, () => {
+                    req.destroy();
+                });
+                req.on('error', () => {});
+            } catch (err) {}
         }, intervalMs);
     }
 }
 
+app.get("/health", (req, res) => {
+    res.status(200).json({ status: "ok" });
+});
+
 app.use((req, res, next) => {
-    if (!webPassword) return next(); 
-    if (req.path === '/web-login') return next(); 
+    if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
+        return next();
+    }
+    const origin = req.headers.origin;
+    const referer = req.headers.referer;
+    const host = (req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+    if (host) {
+        if (origin) {
+            try {
+                if (new URL(origin).host !== host) {
+                    return res.status(403).json({ success: false, error: "跨站请求被拒绝" });
+                }
+            } catch (e) {
+                return res.status(403).json({ success: false, error: "非法的请求来源" });
+            }
+        } else if (referer) {
+            try {
+                if (new URL(referer).host !== host) {
+                    return res.status(403).json({ success: false, error: "跨站请求被拒绝" });
+                }
+            } catch (e) {
+                return res.status(403).json({ success: false, error: "非法的请求来源" });
+            }
+        }
+    }
+    next();
+});
 
-    const cookies = req.headers.cookie || "";
-    const expectedCookie = `auth=${getPasswordHash(webPassword)}`;
-    if (cookies.includes(expectedCookie)) return next(); 
+app.use((req, res, next) => {
+    if (!webPassword) return next();
+    if (req.path === '/web-login' || req.path === '/health') return next();
 
-    res.send(`
+    const cookies = parseCookies(req.headers.cookie || "");
+    const expectedToken = getPasswordHash(webPassword);
+    if (cookies.auth && safeCompare(cookies.auth, expectedToken)) {
+        return next();
+    }
+
+    const accept = req.headers.accept || "";
+    if (req.path.startsWith('/api/') || (req.method !== 'GET' && accept.includes('application/json'))) {
+        return res.status(401).json({ success: false, error: "未登录或登录已过期，请刷新页面重新登录" });
+    }
+
+    res.status(401).send(`
         <!DOCTYPE html>
         <html>
         <head>
@@ -126,9 +214,21 @@ app.use((req, res, next) => {
 });
 
 app.post('/web-login', (req, res) => {
-    if (req.body.password === webPassword) {
+    if (safeCompare(req.body.password || "", webPassword)) {
         const hash = getPasswordHash(webPassword);
-        res.setHeader('Set-Cookie', `auth=${hash}; Max-Age=2592000; HttpOnly; SameSite=None; Secure`); 
+        const forwardedProto = (req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+        const isHttps = req.secure || forwardedProto === 'https';
+        const cookieParts = [
+            `auth=${encodeURIComponent(hash)}`,
+            'Max-Age=2592000',
+            'Path=/',
+            'HttpOnly',
+            'SameSite=Lax'
+        ];
+        if (isHttps) {
+            cookieParts.push('Secure');
+        }
+        res.setHeader('Set-Cookie', cookieParts.join('; '));
         res.redirect('/');
     } else {
         res.send('<script>alert("❌ 密码错误！");window.location.href="/";</script>');
@@ -149,9 +249,14 @@ app.get("/api/events", (req, res) => {
         res.write("data: refresh\n\n");
     };
 
+    const heartbeatTimer = setInterval(() => {
+        res.write(": ping\n\n");
+    }, 25000);
+
     dataEmitter.on("dataChanged", onDataChanged);
 
     req.on("close", () => {
+        clearInterval(heartbeatTimer);
         dataEmitter.removeListener("dataChanged", onDataChanged);
     });
 });
@@ -179,8 +284,8 @@ app.get("/api/backup", (req, res) => {
 });
 
 app.post("/api/backup", (req, res) => {
-    const pwd = req.body.password;
-    if (webPassword && pwd !== webPassword) {
+    const pwd = req.body.password || "";
+    if (webPassword && !safeCompare(pwd, webPassword)) {
         addLog("❌ 备份失败: 密码验证未通过");
         return res.status(403).send("❌ 密码错误，拒绝访问");
     }
@@ -198,7 +303,7 @@ app.post("/api/backup", (req, res) => {
 
 app.post("/api/get-session", (req, res) => {
     const { phoneHash, password } = req.body;
-    if (webPassword && password !== webPassword) {
+    if (webPassword && !safeCompare(password || "", webPassword)) {
         addLog(`❌ 获取 Session 失败: 密码验证未通过`);
         return res.json({ success: false, error: "密码错误" });
     }
@@ -222,7 +327,7 @@ app.post("/api/restore", (req, res) => {
         if (!newData || !Array.isArray(newData.accounts)) {
             return res.json({ success: false, error: "无效的备份文件格式" });
         }
-        
+
         if (!Array.isArray(newData.bots)) newData.bots = [];
         if (!newData.settings) newData.settings = { apiId: 2040, apiHash: "b18441a1ff607e10a989891a5462e627" };
         if (!newData.aiSettings) newData.aiSettings = { model1: "", model2: "", model3: "" };
@@ -230,7 +335,7 @@ app.post("/api/restore", (req, res) => {
 
         saveData(newData);
         addLog("💾 配置已从备份文件恢复！");
-        startKeepAlive(); 
+        startKeepAlive();
         res.json({ success: true });
     } catch (e) {
         res.json({ success: false, error: e.message });
@@ -241,14 +346,18 @@ app.post("/api/fetch-models", async (req, res) => {
     if (!aiEndpoint || !aiKey) {
         return res.json({ success: false, error: "未配置 AI_ENDPOINT 或 AI_KEY 环境变量" });
     }
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 15000);
     try {
         const url = `${aiEndpoint.replace(/\/$/, '')}/models`;
         const response = await fetch(url, {
             method: 'GET',
             headers: {
                 'Authorization': `Bearer ${aiKey}`
-            }
+            },
+            signal: controller.signal
         });
+        clearTimeout(timeoutId);
         if (!response.ok) {
             const errText = await response.text();
             return res.json({ success: false, error: `HTTP ${response.status}: ${errText}` });
@@ -266,6 +375,7 @@ app.post("/api/fetch-models", async (req, res) => {
         }
         res.json({ success: true, models: models });
     } catch (e) {
+        clearTimeout(timeoutId);
         res.json({ success: false, error: e.message });
     }
 });
@@ -275,7 +385,7 @@ app.post("/get-tg-code", async (req, res) => {
     const data = loadData();
     const account = data.accounts.find(a => getPhoneHash(a.phone) === phoneHash);
     if (!account) return res.json({ success: false, error: "账号不存在" });
-    
+
     const phone = account.phone;
     if (runningAccounts.has(phone)) {
         return res.json({ success: false, error: "该账号正在运行签到任务，请稍后再试" });
@@ -289,7 +399,7 @@ app.post("/get-tg-code", async (req, res) => {
     const deviceConf = getDeviceConfig(phone);
     addLog(`[${maskPhone(phone)}] 正在连接并获取官方登录验证码...`);
     const client = new TelegramClient(new StringSession(account.session), apiId, data.settings.apiHash, deviceConf);
-    
+
     try {
         await client.connect();
         const messages = await client.getMessages(777000, { limit: 3 });
@@ -307,18 +417,31 @@ app.post("/get-tg-code", async (req, res) => {
         addLog(`[${maskPhone(phone)}] ❌ 获取验证码失败: ${error.message}`);
         res.json({ success: false, error: error.message });
     } finally {
-        await client.destroy();
+        try {
+            await client.destroy();
+        } catch (e) {}
     }
 });
 
 app.post("/save-keepalive", (req, res) => {
+    const url = (req.body.url || "").trim();
+    if (url.length > 0) {
+        try {
+            const parsed = new URL(url);
+            if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+                return res.json({ success: false, error: "保活网址仅支持 http:// 或 https:// 协议" });
+            }
+        } catch (e) {
+            return res.json({ success: false, error: "请输入有效的 http:// 或 https:// 网址" });
+        }
+    }
+
     let data = loadData();
-    const url = req.body.url.trim();
-    const interval = parseInt(req.body.interval) || 300;
+    const interval = Math.max(60, parseInt(req.body.interval) || 300);
     data.keepAlive = { url: url, interval: interval, enabled: url.length > 0 };
     saveData(data);
     addLog(`⚙️ 保活设置已更新: ${url ? '启用' : '禁用'}`);
-    startKeepAlive(); 
+    startKeepAlive();
     res.json({ success: true });
 });
 
@@ -389,6 +512,7 @@ function parseStepsFromText(stepsStr) {
     const newSteps = [];
     (stepsStr || "").split('\n').forEach(line => {
         line = line.trim();
+        if (!line) return;
         if (line.startsWith('发送并撤回:')) {
             newSteps.push({ type: 'send_delete', text: line.substring(6).trim() });
         } else if (line.startsWith('发送撤回:')) {
@@ -422,40 +546,54 @@ function parseStepsFromText(stepsStr) {
 app.post("/update-bot-config", (req, res) => {
     let data = loadData();
     let bot = data.bots.find(b => b.username === req.body.bot);
-    if (bot) {
-        let newUsername = req.body.botUsername.trim();
-        if (!newUsername.startsWith("@")) {
-            newUsername = "@" + newUsername;
-        }
-        
-        const isDuplicate = data.bots.some(b => b.username === newUsername && b.username !== bot.username);
-        if (isDuplicate) {
-            return res.json({ success: false, error: "该用户名已存在，请勿重复添加" });
-        }
-
-        const oldUsername = bot.username;
-        bot.username = newUsername;
-        bot.name = req.body.botName ? req.body.botName.trim() : newUsername;
-        bot.checkinIntervalDays = Math.max(1, parseInt(req.body.checkinIntervalDays) || 1);
-        bot.renewIntervalDays = Math.max(0, parseInt(req.body.renewIntervalDays) || 0);
-
-        const parsedSteps = parseStepsFromText(req.body.stepsStr);
-        bot.steps = parsedSteps.length > 0 ? parsedSteps : [...defaultSteps];
-
-        bot.renewSteps = parseStepsFromText(req.body.renewStepsStr);
-        bot.checkKeywords = req.body.checkKeywords || "";
-        
-        saveData(data);
-        addLog(`⚙️ 已更新机器人配置: ${oldUsername} -> ${newUsername} (${bot.name})`);
+    if (!bot) {
+        return res.json({ success: false, error: "机器人不存在" });
     }
+
+    let newUsername = (req.body.botUsername || "").trim();
+    if (!newUsername) {
+        return res.json({ success: false, error: "机器人用户名不能为空" });
+    }
+    if (!newUsername.startsWith("@")) {
+        newUsername = "@" + newUsername;
+    }
+
+    const isDuplicate = data.bots.some(b => b.username === newUsername && b.username !== bot.username);
+    if (isDuplicate) {
+        return res.json({ success: false, error: "该用户名已存在，请勿重复添加" });
+    }
+
+    const rawStepsStr = (req.body.stepsStr || "").trim();
+    const parsedSteps = parseStepsFromText(rawStepsStr);
+    if (rawStepsStr.length > 0 && parsedSteps.length === 0) {
+        return res.json({ success: false, error: "签到步骤格式无法识别，请检查每行指令前缀（如 发送: / 点击: / Ai识别 / 小程序:）" });
+    }
+
+    const rawRenewStepsStr = (req.body.renewStepsStr || "").trim();
+    const parsedRenewSteps = parseStepsFromText(rawRenewStepsStr);
+    if (rawRenewStepsStr.length > 0 && parsedRenewSteps.length === 0) {
+        return res.json({ success: false, error: "续费步骤格式无法识别，请检查每行指令前缀（如 发送: / 点击: / Ai识别 / 小程序:）" });
+    }
+
+    const oldUsername = bot.username;
+    bot.username = newUsername;
+    bot.name = req.body.botName ? req.body.botName.trim() : newUsername;
+    bot.checkinIntervalDays = Math.max(1, parseInt(req.body.checkinIntervalDays) || 1);
+    bot.renewIntervalDays = Math.max(0, parseInt(req.body.renewIntervalDays) || 0);
+    bot.steps = parsedSteps;
+    bot.renewSteps = parsedRenewSteps;
+    bot.checkKeywords = req.body.checkKeywords || "";
+
+    saveData(data);
+    addLog(`⚙️ 已更新机器人配置: ${oldUsername} -> ${newUsername} (${bot.name})`);
     res.json({ success: true });
 });
 
 app.post("/add-bot", (req, res) => {
     let data = loadData();
-    let botUsername = req.body.botUsername.trim();
+    let botUsername = (req.body.botUsername || "").trim();
     let customName = req.body.customName ? req.body.customName.trim() : botUsername;
-    
+
     if (botUsername) {
         if (!botUsername.startsWith("@")) {
             botUsername = "@" + botUsername;
@@ -464,7 +602,7 @@ app.post("/add-bot", (req, res) => {
         if (!data.bots.find(b => b.username === botUsername)) {
             data.bots.push({
                 username: botUsername,
-                name: customName, 
+                name: customName,
                 steps: [...defaultSteps],
                 checkinIntervalDays: 1,
                 renewIntervalDays: 0,
@@ -497,11 +635,11 @@ app.post("/delete-account", async (req, res) => {
     let data = loadData();
     const account = data.accounts.find(a => getPhoneHash(a.phone) === phoneHash);
     if (!account) return res.json({ success: false, error: "账号不存在" });
-    
+
     const phone = account.phone;
     const maskedPhone = maskPhone(phone);
     const apiId = Number(data.settings.apiId);
-    
+
     if (Number.isInteger(apiId) && apiId > 0 && account.session) {
         addLog(`📱 [${maskedPhone}] 正在尝试向 Telegram 服务器发送登出请求...`);
         const deviceConf = getDeviceConfig(phone);
@@ -521,7 +659,7 @@ app.post("/delete-account", async (req, res) => {
 
     data = loadData();
     data.accounts = data.accounts.filter(a => a.phone !== phone);
-    
+
     if (data.bots) {
         data.bots.forEach(bot => {
             if (bot.enabledAccounts) {
@@ -532,7 +670,7 @@ app.post("/delete-account", async (req, res) => {
             }
         });
     }
-    
+
     saveData(data);
     addLog(`🗑️ 已彻底退出并删除账号: ${maskedPhone}`);
     res.json({ success: true });
@@ -541,9 +679,14 @@ app.post("/delete-account", async (req, res) => {
 app.post("/run-all", async (req, res) => {
     addLog("▶️ 手动触发了全员签到任务！");
     res.json({ success: true });
-    const data = loadData();
-    for (const account of data.accounts) {
-        await runCheckinForAccount(account.phone, true);
+    try {
+        const data = loadData();
+        const phones = (data.accounts || []).map(a => a.phone);
+        for (const phone of phones) {
+            await runCheckinForAccount(phone, true);
+        }
+    } catch (err) {
+        addLog(`❌ 全员签到任务执行异常: ${err.message}`);
     }
 });
 
@@ -555,7 +698,11 @@ app.post("/run-account", async (req, res) => {
 
     addLog(`▶️ 手动触发了单账号签到任务: ${maskPhone(account.phone)}！`);
     res.json({ success: true });
-    await runCheckinForAccount(account.phone, true);
+    try {
+        await runCheckinForAccount(account.phone, true);
+    } catch (err) {
+        addLog(`❌ 单账号签到任务异常: ${err.message}`);
+    }
 });
 
 app.post("/run-single-bot", async (req, res) => {
@@ -566,7 +713,11 @@ app.post("/run-single-bot", async (req, res) => {
 
     addLog(`▶️ 手动触发了单机器人测试: ${req.body.bot} (账号: ${maskPhone(account.phone)})！`);
     res.json({ success: true });
-    await runCheckinForAccount(account.phone, true, req.body.bot);
+    try {
+        await runCheckinForAccount(account.phone, true, req.body.bot);
+    } catch (err) {
+        addLog(`❌ 单机器人测试异常: ${err.message}`);
+    }
 });
 
 app.post("/run-single-renew", async (req, res) => {
@@ -577,183 +728,260 @@ app.post("/run-single-renew", async (req, res) => {
 
     addLog(`▶️ 手动触发了单机器人续费测试: ${req.body.bot} (账号: ${maskPhone(account.phone)})！`);
     res.json({ success: true });
-    await runRenewForAccount(account.phone, req.body.bot);
+    try {
+        await runRenewForAccount(account.phone, req.body.bot);
+    } catch (err) {
+        addLog(`❌ 单机器人续费测试异常: ${err.message}`);
+    }
 });
 
 app.post("/login-session", async (req, res) => {
-    const sessionStr = req.body.sessionString.trim();
+    const sessionStr = (req.body.sessionString || "").trim();
+    if (!sessionStr) {
+        return res.json({ success: false, error: "Session 不能为空" });
+    }
     let data = loadData();
     addLog(`尝试使用提供的 Session 密钥登录...`);
-    
+
     const apiId = Number(data.settings.apiId);
     if (!Number.isInteger(apiId) || apiId <= 0) {
         return res.json({ success: false, error: "Telegram API ID 配置无效" });
     }
 
-    const freeIdx = getNextAvailableDeviceIndex();
     const deviceConf = getDeviceConfig();
     const tempClient = new TelegramClient(new StringSession(sessionStr), apiId, data.settings.apiHash, deviceConf);
     try {
         await tempClient.connect();
         const me = await tempClient.getMe();
         const phone = "+" + me.phone;
-        
+
         data = loadData();
-        if (!data.accounts.find(a => a.phone === phone)) {
+        const existingAccount = data.accounts.find(a => a.phone === phone);
+        if (!existingAccount) {
             const assignedDevice = getDeviceConfig(phone);
             data.accounts.push({ phone: phone, session: sessionStr, deviceIndex: assignedDevice.deviceIndex });
             saveData(data);
             addLog(`✅ 密钥登录成功！识别到账号: ${maskPhone(phone)}，已分配独立设备: ${assignedDevice.deviceModel}`);
         } else {
-            addLog(`✅ 密钥登录成功！账号已存在: ${maskPhone(phone)}`);
+            existingAccount.session = sessionStr;
+            saveData(data);
+            addLog(`✅ 密钥登录成功！已更新账号 ${maskPhone(phone)} 的 Session 密钥`);
         }
         res.json({ success: true });
     } catch (error) {
         addLog(`❌ 密钥登录失败: ${error.message}`);
         res.json({ success: false, error: "密钥无效或已过期: " + error.message });
     } finally {
-        await tempClient.destroy();
+        try {
+            await tempClient.destroy();
+        } catch (e) {}
     }
 });
 
-const loginEmitter = new EventEmitter();
-let loginState = {
-    client: null,
-    phone: "",
-    resolvePhoneCode: null,
-    resolvePassword: null
-};
+const loginSessions = new Map();
+
+async function cleanupLoginSession(loginId) {
+    const sessionObj = loginSessions.get(loginId);
+    if (!sessionObj) return;
+    loginSessions.delete(loginId);
+    if (sessionObj.expireTimer) clearTimeout(sessionObj.expireTimer);
+    if (sessionObj.client) {
+        try {
+            await sessionObj.client.destroy();
+        } catch (e) {}
+        sessionObj.client = null;
+    }
+}
+
+function getLoginSession(loginId) {
+    if (loginId && loginSessions.has(loginId)) {
+        return loginSessions.get(loginId);
+    }
+    if (!loginId && loginSessions.size === 1) {
+        return loginSessions.values().next().value;
+    }
+    return null;
+}
 
 app.post("/send-code", async (req, res) => {
-    const data = loadData();
-    if (loginState.client) {
-        try {
-            await loginState.client.destroy();
-        } catch (e) {}
-        loginState.client = null;
+    const phone = (req.body.phone || "").trim();
+    if (!phone) {
+        return res.json({ success: false, error: "手机号不能为空" });
     }
-    loginState.phone = req.body.phone.trim();
-    
+    const data = loadData();
+
     const apiId = Number(data.settings.apiId);
     if (!Number.isInteger(apiId) || apiId <= 0) {
         return res.json({ success: false, error: "Telegram API ID 配置无效" });
     }
 
-    const deviceConf = getDeviceConfig(loginState.phone);
-    loginState.client = new TelegramClient(new StringSession(""), apiId, data.settings.apiHash, deviceConf);
-    
-    loginState.client.start({
-        phoneNumber: loginState.phone,
+    const loginId = crypto.randomUUID();
+    const emitter = new EventEmitter();
+    const deviceConf = getDeviceConfig(phone);
+    const client = new TelegramClient(new StringSession(""), apiId, data.settings.apiHash, deviceConf);
+
+    const sessionObj = {
+        id: loginId,
+        client,
+        phone,
+        emitter,
+        resolvePhoneCode: null,
+        resolvePassword: null,
+        expireTimer: setTimeout(() => {
+            cleanupLoginSession(loginId);
+        }, 5 * 60 * 1000)
+    };
+    loginSessions.set(loginId, sessionObj);
+
+    client.start({
+        phoneNumber: phone,
         phoneCode: async () => {
-            loginEmitter.emit('waiting_code');
-            return new Promise(resolve => { loginState.resolvePhoneCode = resolve; });
+            emitter.emit('waiting_code');
+            return new Promise(resolve => { sessionObj.resolvePhoneCode = resolve; });
         },
         password: async () => {
-            loginEmitter.emit('waiting_password');
-            return new Promise(resolve => { loginState.resolvePassword = resolve; });
+            emitter.emit('waiting_password');
+            return new Promise(resolve => { sessionObj.resolvePassword = resolve; });
         },
         onError: (err) => {
-            loginEmitter.emit('error', err.message);
+            emitter.emit('error', err.message);
         }
     }).then(async () => {
-        loginEmitter.emit('success');
-        const sessionString = loginState.client.session.save();
+        emitter.emit('success');
+        const sessionString = client.session.save();
         let currentData = loadData();
-        if (!currentData.accounts.find(a => a.phone === loginState.phone)) {
-            const devConf = getDeviceConfig(loginState.phone);
-            currentData.accounts.push({ phone: loginState.phone, session: sessionString, deviceIndex: devConf.deviceIndex });
+        const existingAccount = currentData.accounts.find(a => a.phone === phone);
+        if (!existingAccount) {
+            const devConf = getDeviceConfig(phone);
+            currentData.accounts.push({ phone: phone, session: sessionString, deviceIndex: devConf.deviceIndex });
             saveData(currentData);
             addLog(`✅ 手机号登录成功！分配独立设备: ${devConf.deviceModel}`);
+        } else {
+            existingAccount.session = sessionString;
+            saveData(currentData);
+            addLog(`✅ 手机号重新登录成功！已更新账号 ${maskPhone(phone)} 的 Session 密钥`);
         }
-        await loginState.client.destroy();
-        loginState.client = null;
+        await cleanupLoginSession(loginId);
     }).catch(async err => {
-        loginEmitter.emit('error', err.message);
-        if (loginState.client) {
-            await loginState.client.destroy();
-            loginState.client = null;
-        }
+        emitter.emit('error', err.message);
+        await cleanupLoginSession(loginId);
     });
 
     let timeout;
-    const onWaitingCode = () => { cleanup(); res.json({ success: true }); };
-    const onError = (msg) => { cleanup(); res.json({ success: false, error: msg }); };
-    
+    let responded = false;
+    const onWaitingCode = () => {
+        if (responded) return;
+        responded = true;
+        cleanup();
+        res.json({ success: true, loginId });
+    };
+    const onError = (msg) => {
+        if (responded) return;
+        responded = true;
+        cleanup();
+        cleanupLoginSession(loginId);
+        res.json({ success: false, error: msg });
+    };
+
     function cleanup() {
         clearTimeout(timeout);
-        loginEmitter.removeListener('waiting_code', onWaitingCode);
-        loginEmitter.removeListener('error', onError);
+        emitter.removeListener('waiting_code', onWaitingCode);
+        emitter.removeListener('error', onError);
     }
-    
-    timeout = setTimeout(() => { cleanup(); res.json({ success: false, error: "请求超时，请重试" }); }, 30000);
-    loginEmitter.once('waiting_code', onWaitingCode);
-    loginEmitter.once('error', onError);
+
+    timeout = setTimeout(() => {
+        if (responded) return;
+        responded = true;
+        cleanup();
+        cleanupLoginSession(loginId);
+        res.json({ success: false, error: "请求超时，请重试" });
+    }, 30000);
+    emitter.once('waiting_code', onWaitingCode);
+    emitter.once('error', onError);
 });
 
 app.post("/verify-code", async (req, res) => {
-    const code = req.body.code.trim();
-    if (!loginState.resolvePhoneCode) return res.json({ success: false, error: "未在等待验证码" });
+    const code = (req.body.code || "").trim();
+    const sessionObj = getLoginSession(req.body.loginId);
+    if (!sessionObj || !sessionObj.resolvePhoneCode) {
+        return res.json({ success: false, error: "未在等待验证码或登录会话已过期" });
+    }
 
+    const { emitter } = sessionObj;
     let timeout;
-    const onWaitingPassword = () => { cleanup(); res.json({ success: false, needPassword: true }); };
-    const onSuccess = () => { cleanup(); res.json({ success: true }); };
-    const onError = (msg) => { cleanup(); res.json({ success: false, error: msg }); };
-    const onWaitingCodeAgain = () => { cleanup(); res.json({ success: false, error: "验证码错误，请重新输入" }); };
+    let responded = false;
+    const onWaitingPassword = () => { if (responded) return; responded = true; cleanup(); res.json({ success: false, needPassword: true, loginId: sessionObj.id }); };
+    const onSuccess = () => { if (responded) return; responded = true; cleanup(); res.json({ success: true }); };
+    const onError = (msg) => { if (responded) return; responded = true; cleanup(); res.json({ success: false, error: msg }); };
+    const onWaitingCodeAgain = () => { if (responded) return; responded = true; cleanup(); res.json({ success: false, error: "验证码错误，请重新输入" }); };
 
     function cleanup() {
         clearTimeout(timeout);
-        loginEmitter.removeListener('waiting_password', onWaitingPassword);
-        loginEmitter.removeListener('success', onSuccess);
-        loginEmitter.removeListener('error', onError);
-        loginEmitter.removeListener('waiting_code', onWaitingCodeAgain);
+        emitter.removeListener('waiting_password', onWaitingPassword);
+        emitter.removeListener('success', onSuccess);
+        emitter.removeListener('error', onError);
+        emitter.removeListener('waiting_code', onWaitingCodeAgain);
     }
 
-    timeout = setTimeout(() => { cleanup(); res.json({ success: false, error: "请求超时，请重试" }); }, 30000);
-    loginEmitter.once('waiting_password', onWaitingPassword);
-    loginEmitter.once('success', onSuccess);
-    loginEmitter.once('error', onError);
-    loginEmitter.once('waiting_code', onWaitingCodeAgain);
+    timeout = setTimeout(() => { if (responded) return; responded = true; cleanup(); res.json({ success: false, error: "请求超时，请重试" }); }, 30000);
+    emitter.once('waiting_password', onWaitingPassword);
+    emitter.once('success', onSuccess);
+    emitter.once('error', onError);
+    emitter.once('waiting_code', onWaitingCodeAgain);
 
-    const resolve = loginState.resolvePhoneCode;
-    loginState.resolvePhoneCode = null;
+    const resolve = sessionObj.resolvePhoneCode;
+    sessionObj.resolvePhoneCode = null;
     resolve(code);
 });
 
 app.post("/verify-password", async (req, res) => {
-    const password = req.body.password; 
-    if (!loginState.resolvePassword) return res.json({ success: false, error: "未在等待密码" });
+    const password = req.body.password;
+    const sessionObj = getLoginSession(req.body.loginId);
+    if (!sessionObj || !sessionObj.resolvePassword) {
+        return res.json({ success: false, error: "未在等待密码或登录会话已过期" });
+    }
 
+    const { emitter } = sessionObj;
     let timeout;
-    const onSuccess = () => { cleanup(); res.json({ success: true }); };
-    const onError = (msg) => { cleanup(); res.json({ success: false, error: msg }); };
-    const onWaitingPasswordAgain = () => { cleanup(); res.json({ success: false, error: "密码错误，请重新输入" }); };
+    let responded = false;
+    const onSuccess = () => { if (responded) return; responded = true; cleanup(); res.json({ success: true }); };
+    const onError = (msg) => { if (responded) return; responded = true; cleanup(); res.json({ success: false, error: msg }); };
+    const onWaitingPasswordAgain = () => { if (responded) return; responded = true; cleanup(); res.json({ success: false, error: "密码错误，请重新输入" }); };
 
     function cleanup() {
         clearTimeout(timeout);
-        loginEmitter.removeListener('success', onSuccess);
-        loginEmitter.removeListener('error', onError);
-        loginEmitter.removeListener('waiting_password', onWaitingPasswordAgain);
+        emitter.removeListener('success', onSuccess);
+        emitter.removeListener('error', onError);
+        emitter.removeListener('waiting_password', onWaitingPasswordAgain);
     }
 
-    timeout = setTimeout(() => { cleanup(); res.json({ success: false, error: "请求超时，请重试" }); }, 30000);
-    loginEmitter.once('success', onSuccess);
-    loginEmitter.once('error', onError);
-    loginEmitter.once('waiting_password', onWaitingPasswordAgain);
+    timeout = setTimeout(() => { if (responded) return; responded = true; cleanup(); res.json({ success: false, error: "请求超时，请重试" }); }, 30000);
+    emitter.once('success', onSuccess);
+    emitter.once('error', onError);
+    emitter.once('waiting_password', onWaitingPasswordAgain);
 
-    const resolve = loginState.resolvePassword;
-    loginState.resolvePassword = null;
+    const resolve = sessionObj.resolvePassword;
+    sessionObj.resolvePassword = null;
     resolve(password);
 });
 
 let isRunning = false;
-setInterval(async () => {
-    if (isRunning || isBeijingQuietHours()) return;
+const schedulerTimer = setInterval(async () => {
+    if (isBeijingQuietHours()) {
+        const data = loadData();
+        if (applyQuietHoursToDueTasks(data)) {
+            saveData(data);
+        }
+        return;
+    }
+    if (isRunning) return;
     isRunning = true;
     try {
         const data = loadData();
-        for (const account of data.accounts) {
+        const phones = (data.accounts || []).map(a => a.phone);
+        for (const phone of phones) {
             if (isBeijingQuietHours()) break;
-            await runCheckinForAccount(account.phone, false);
+            await runCheckinForAccount(phone, false);
         }
     } catch (error) {
         addLog(`❌ 定时签到轮询失败: ${error.message}`);
@@ -762,9 +990,45 @@ setInterval(async () => {
     }
 }, 60 * 1000);
 
+let httpServer = null;
+let isShuttingDown = false;
+
+async function gracefulShutdown(signal) {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+    addLog(`🛑 收到 ${signal} 信号，正在安全关闭服务...`);
+
+    clearInterval(schedulerTimer);
+    if (keepAliveTimer) {
+        clearInterval(keepAliveTimer);
+        keepAliveTimer = null;
+    }
+
+    for (const loginId of Array.from(loginSessions.keys())) {
+        await cleanupLoginSession(loginId);
+    }
+
+    if (httpServer) {
+        await new Promise((resolve) => {
+            httpServer.close(() => resolve());
+            setTimeout(resolve, 3000);
+        });
+    }
+
+    await closeDatabase();
+    process.exit(0);
+}
+
+process.on("SIGTERM", () => gracefulShutdown("SIGTERM"));
+process.on("SIGINT", () => gracefulShutdown("SIGINT"));
+
 async function startApp() {
     await initDatabase();
-    app.listen(port, async () => {
+    const initialData = loadData();
+    if (applyQuietHoursToDueTasks(initialData)) {
+        saveData(initialData);
+    }
+    httpServer = app.listen(port, async () => {
         addLog(`🚀 控制台服务已启动，监听端口 ${port}`);
         startKeepAlive();
         await importSessionsFromEnv();
